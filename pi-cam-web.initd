@@ -1,0 +1,13 @@
+#!/sbin/openrc-run
+
+name="pi-cam-web"
+description="libcamera-vid HDMI display and WebSocket H.264 stream"
+command="/usr/local/bin/pi-cam-web.sh"
+command_background=true
+pidfile="/run/${RC_SVCNAME}.pid"
+output_log="/var/log/pi-cam-web.log"
+error_log="/var/log/pi-cam-web.err"
+
+depend() {
+    need net udev
+}
