@@ -9,7 +9,7 @@ Minimal C WebSocket server that reads raw H.264 from `stdin` and broadcasts it a
 Bundles a gzip-compressed copy of `jmuxer.min.js` directly into the binary so the player works without internet access:
 
 ```sh
-apk add curl gzip xxd
+apk add build-base curl gzip xxd
 curl -L https://cdn.jsdelivr.net/npm/jmuxer@2.0.5/dist/jmuxer.min.js | gzip -9 > jmuxer.min.js.gz
 xxd -i jmuxer.min.js.gz > jmuxer_js.h
 gcc -O3 -mcpu=cortex-a53 -flto -s -Wall -Wextra -o /usr/local/bin/ws_h264_server ws_h264_server.c
@@ -20,6 +20,7 @@ gcc -O3 -mcpu=cortex-a53 -flto -s -Wall -Wextra -o /usr/local/bin/ws_h264_server
 Loads `jmuxer.min.js` from jsDelivr CDN (no `jmuxer_js.h` header needed):
 
 ```sh
+apk add build-base
 gcc -O3 -mcpu=cortex-a53 -flto -s -Wall -Wextra -o /usr/local/bin/ws_h264_server ws_h264_server_cdn.c
 ```
 
