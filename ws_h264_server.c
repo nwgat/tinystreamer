@@ -19,7 +19,7 @@
 #define HTTP_BUF_SIZE 2048
 #define PIPE_BUF_BYTES 262144
 #define SOCK_SNDBUF_BYTES 262144
-#define CLIENT_TX_BUF_SIZE (512 * 1024)
+#define CLIENT_TX_BUF_SIZE (2 * 1024 * 1024)
 
 /* --- Minimal SHA-1 (RFC 3174) for WebSocket Handshake --- */
 static inline uint32_t rol32(uint32_t v, int bits) {
@@ -204,6 +204,8 @@ static void queue_client_tx(struct Client *c, const uint8_t *data, size_t len) {
 
     if (len > CLIENT_TX_BUF_SIZE || c->tx_len + len > CLIENT_TX_BUF_SIZE) {
         fprintf(stderr, "WebSocket viewer too slow, disconnecting\n");
+        struct linger lg = {1, 0};
+        setsockopt(c->fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
         close_client(c);
         return;
     }
@@ -357,6 +359,9 @@ int main(int argc, char *argv[]) {
                 int sndbuf = SOCK_SNDBUF_BYTES;
                 setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
                 setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+#ifdef TCP_CONGESTION
+                setsockopt(cfd, IPPROTO_TCP, TCP_CONGESTION, "bbr", 3);
+#endif
 
                 int placed = 0;
                 for (int i = 0; i < MAX_CLIENTS; i++) {
