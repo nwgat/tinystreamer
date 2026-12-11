@@ -15,11 +15,13 @@
 #include "jmuxer_js.h"
 
 #define MAX_CLIENTS 16
-#define READ_BUF_SIZE 65535
 #define HTTP_BUF_SIZE 2048
 #define PIPE_BUF_BYTES 262144
 #define SOCK_SNDBUF_BYTES 262144
-#define CLIENT_TX_BUF_SIZE (2 * 1024 * 1024)
+#define NAL_BUF_SIZE (1024 * 1024)
+#define MAX_PARAM_SIZE 1024
+#define CLIENT_TX_BUF_SIZE (1024 * 1024)
+#define CLIENT_DROP_THRESH (256 * 1024)
 
 /* --- Minimal SHA-1 (RFC 3174) for WebSocket Handshake --- */
 static inline uint32_t rol32(uint32_t v, int bits) {
@@ -102,39 +104,12 @@ static const char INDEX_HTML[] =
     "<script src='/jmuxer.min.js'></script>"
     "</head><body><video id='player' autoplay muted playsinline></video>"
     "<script>"
-    "function findSC(a,from){"
-    "  for(let i=from;i<=a.length-4;i++){"
-    "    if(a[i]===0&&a[i+1]===0&&a[i+2]===0&&a[i+3]===1)return i;"
-    "  }return -1;"
-    "}"
     "function start(){"
     "  const jmuxer=new JMuxer({node:'player',mode:'video',flushingTime:50,fps:30,debug:false});"
     "  const proto=location.protocol==='https:'?'wss://':'ws://';"
     "  const ws=new WebSocket(proto+location.host+'/ws');"
     "  ws.binaryType='arraybuffer';"
-    "  let buf=new Uint8Array(0),gotKey=false;"
-    "  ws.onmessage=(e)=>{"
-    "    const chunk=new Uint8Array(e.data);"
-    "    const nextBuf=new Uint8Array(buf.length+chunk.length);"
-    "    nextBuf.set(buf);nextBuf.set(chunk,buf.length);buf=nextBuf;"
-    "    const first=findSC(buf,0);"
-    "    if(first<0){if(buf.length>3)buf=buf.slice(buf.length-3);return;}"
-    "    if(first>0)buf=buf.subarray(first);"
-    "    let pos=0,last=0,sps=-1,cut=-1;"
-    "    while(true){"
-    "      const nxt=findSC(buf,pos+4);"
-    "      if(nxt<0)break;"
-    "      const t=buf[pos+4]&0x1f;"
-    "      if(!gotKey){"
-    "        if(t===7&&sps<0)sps=pos;"
-    "        else if(t===5){gotKey=true;const st=sps>=0?sps:pos;jmuxer.feed({video:buf.slice(st,nxt)});buf=buf.subarray(nxt);pos=0;last=0;sps=-1;cut=-1;continue;}"
-    "      }else if(t===1||t===5){cut=nxt;}"
-    "      pos=nxt;last=nxt;"
-    "    }"
-    "    if(gotKey&&cut>0){jmuxer.feed({video:buf.slice(0,cut)});buf=buf.subarray(cut);}"
-    "    else if(!gotKey){buf=buf.subarray(sps>=0?sps:last);}"
-    "    if(buf.length>2097152){buf=new Uint8Array(0);gotKey=false;}"
-    "  };"
+    "  ws.onmessage=(e)=>{jmuxer.feed({video:new Uint8Array(e.data)});};"
     "  ws.onclose=()=>{jmuxer.destroy();setTimeout(start,200);};"
     "}"
     "start();"
@@ -150,6 +125,7 @@ struct Client {
     uint8_t *tx_buf;
     size_t tx_head;
     size_t tx_len;
+    int wait_keyframe;
 };
 
 static inline int set_nonblocking(int fd) {
@@ -163,6 +139,7 @@ static void close_client(struct Client *c) {
     c->tx_buf = NULL;
     c->tx_head = 0;
     c->tx_len = 0;
+    c->wait_keyframe = 0;
     c->fd = -1;
     c->state = STATE_UNUSED;
     c->req_len = 0;
@@ -202,19 +179,111 @@ static void queue_client_tx(struct Client *c, const uint8_t *data, size_t len) {
         len -= (size_t)sent;
     }
 
-    if (len > CLIENT_TX_BUF_SIZE || c->tx_len + len > CLIENT_TX_BUF_SIZE) {
-        fprintf(stderr, "WebSocket viewer too slow, disconnecting\n");
-        struct linger lg = {1, 0};
-        setsockopt(c->fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
-        close_client(c);
-        return;
-    }
     if (c->tx_head > 0 && c->tx_head + c->tx_len + len > CLIENT_TX_BUF_SIZE) {
         memmove(c->tx_buf, c->tx_buf + c->tx_head, c->tx_len);
         c->tx_head = 0;
     }
     memcpy(c->tx_buf + c->tx_head + c->tx_len, data, len);
     c->tx_len += len;
+}
+
+static void broadcast_ws_frame(struct Client *clients, uint8_t *ws_buf,
+                               size_t payload_len, int is_keyframe) {
+    uint8_t *send_ptr;
+    size_t send_len;
+
+    if (payload_len <= 125) {
+        ws_buf[8] = 0x82;
+        ws_buf[9] = (uint8_t)payload_len;
+        send_ptr = ws_buf + 8;
+        send_len = payload_len + 2;
+    } else if (payload_len <= 65535) {
+        ws_buf[6] = 0x82;
+        ws_buf[7] = 126;
+        ws_buf[8] = (uint8_t)((payload_len >> 8) & 0xFF);
+        ws_buf[9] = (uint8_t)(payload_len & 0xFF);
+        send_ptr = ws_buf + 6;
+        send_len = payload_len + 4;
+    } else {
+        ws_buf[0] = 0x82;
+        ws_buf[1] = 127;
+        uint64_t plen = (uint64_t)payload_len;
+        for (int i = 0; i < 8; i++) {
+            ws_buf[2 + i] = (uint8_t)((plen >> ((7 - i) * 8)) & 0xFF);
+        }
+        send_ptr = ws_buf;
+        send_len = payload_len + 10;
+    }
+
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        struct Client *c = &clients[i];
+        if (c->state != STATE_WS) continue;
+
+        if (is_keyframe) {
+            if (c->tx_len + send_len <= CLIENT_TX_BUF_SIZE) {
+                c->wait_keyframe = 0;
+                queue_client_tx(c, send_ptr, send_len);
+            } else {
+                c->wait_keyframe = 1;
+            }
+        } else {
+            if (c->wait_keyframe) continue;
+            if (c->tx_len + send_len > CLIENT_DROP_THRESH) {
+                c->wait_keyframe = 1;
+                continue;
+            }
+            queue_client_tx(c, send_ptr, send_len);
+        }
+    }
+}
+
+static ssize_t find_start_code(const uint8_t *buf, size_t len, size_t from) {
+    while (from + 4 <= len) {
+        const uint8_t *p = memchr(buf + from, 0, len - from - 3);
+        if (!p) return -1;
+        size_t idx = (size_t)(p - buf);
+        if (buf[idx + 1] == 0 && buf[idx + 2] == 0 && buf[idx + 3] == 1) {
+            return (ssize_t)idx;
+        }
+        from = idx + 1;
+    }
+    return -1;
+}
+
+static void process_nal(struct Client *clients, const uint8_t *nal, size_t nal_len) {
+    static uint8_t sps[MAX_PARAM_SIZE];
+    static uint8_t pps[MAX_PARAM_SIZE];
+    static size_t sps_len = 0;
+    static size_t pps_len = 0;
+    static uint8_t ws_buf[10 + NAL_BUF_SIZE + 2 * MAX_PARAM_SIZE] __attribute__((aligned(64)));
+
+    if (nal_len < 5) return;
+    uint8_t nal_type = nal[4] & 0x1F;
+
+    if (nal_type == 7) {
+        if (nal_len <= MAX_PARAM_SIZE) {
+            memcpy(sps, nal, nal_len);
+            sps_len = nal_len;
+        }
+    } else if (nal_type == 8) {
+        if (nal_len <= MAX_PARAM_SIZE) {
+            memcpy(pps, nal, nal_len);
+            pps_len = nal_len;
+        }
+    } else if (nal_type == 5) {
+        if (sps_len == 0 || pps_len == 0) return;
+        size_t total = sps_len + pps_len + nal_len;
+        if (total > NAL_BUF_SIZE) return;
+        uint8_t *dst = ws_buf + 10;
+        memcpy(dst, sps, sps_len);
+        memcpy(dst + sps_len, pps, pps_len);
+        memcpy(dst + sps_len + pps_len, nal, nal_len);
+        broadcast_ws_frame(clients, ws_buf, total, 1);
+    } else if (nal_type == 1) {
+        if (nal_len > NAL_BUF_SIZE) return;
+        memcpy(ws_buf + 10, nal, nal_len);
+        broadcast_ws_frame(clients, ws_buf, nal_len, 0);
+    }
 }
 
 static void handle_http(struct Client *c) {
@@ -254,6 +323,7 @@ static void handle_http(struct Client *c) {
         if (!c->tx_buf) { close_client(c); return; }
         c->tx_head = 0;
         c->tx_len = 0;
+        c->wait_keyframe = 1;
 
         char resp[256];
         int rlen = snprintf(resp, sizeof(resp),
@@ -325,7 +395,8 @@ int main(int argc, char *argv[]) {
         clients[i].state = STATE_UNUSED;
     }
 
-    static uint8_t frame_buf[4 + READ_BUF_SIZE] __attribute__((aligned(64)));
+    static uint8_t nal_buf[NAL_BUF_SIZE] __attribute__((aligned(64)));
+    size_t nal_buf_len = 0;
     fprintf(stderr, "ws_h264_server listening on http://0.0.0.0:%d\n", port);
 
     while (1) {
@@ -397,31 +468,30 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        /* Read raw H.264 from stdin and broadcast as WebSocket binary frames */
+        /* Read raw H.264 from stdin, frame Annex-B NALs, and broadcast */
         if (pfds[0].revents & (POLLIN | POLLHUP)) {
-            ssize_t n = read(STDIN_FILENO, frame_buf + 4, READ_BUF_SIZE);
+            if (nal_buf_len >= NAL_BUF_SIZE) nal_buf_len = 0;
+            ssize_t n = read(STDIN_FILENO, nal_buf + nal_buf_len,
+                             NAL_BUF_SIZE - nal_buf_len);
             if (n == 0) break;
             if (n < 0) continue;
+            nal_buf_len += (size_t)n;
 
-            uint8_t *send_ptr;
-            size_t send_len;
-            if (n <= 125) {
-                frame_buf[2] = 0x82;
-                frame_buf[3] = (uint8_t)n;
-                send_ptr = frame_buf + 2;
-                send_len = (size_t)n + 2;
+            ssize_t s = find_start_code(nal_buf, nal_buf_len, 0);
+            if (s < 0) {
+                if (nal_buf_len > 3) {
+                    memmove(nal_buf, nal_buf + nal_buf_len - 3, 3);
+                    nal_buf_len = 3;
+                }
             } else {
-                frame_buf[0] = 0x82;
-                frame_buf[1] = 126;
-                frame_buf[2] = (uint8_t)((n >> 8) & 0xFF);
-                frame_buf[3] = (uint8_t)(n & 0xFF);
-                send_ptr = frame_buf;
-                send_len = (size_t)n + 4;
-            }
-
-            for (int i = 0; i < MAX_CLIENTS; i++) {
-                if (clients[i].state != STATE_WS) continue;
-                queue_client_tx(&clients[i], send_ptr, send_len);
+                ssize_t next;
+                while ((next = find_start_code(nal_buf, nal_buf_len, (size_t)s + 4)) >= 0) {
+                    process_nal(clients, nal_buf + s, (size_t)(next - s));
+                    s = next;
+                }
+                size_t rem = nal_buf_len - (size_t)s;
+                if (s > 0 && rem > 0) memmove(nal_buf, nal_buf + s, rem);
+                nal_buf_len = rem;
             }
         }
     }
