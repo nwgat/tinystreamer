@@ -406,7 +406,14 @@ int main(int argc, char *argv[]) {
 
     static uint8_t nal_buf[NAL_BUF_SIZE] __attribute__((aligned(64)));
     size_t nal_buf_len = 0;
-    fprintf(stderr, "ws_h264_server listening on http://0.0.0.0:%d (fps=%d)\n", port, fps);
+    fprintf(stderr,
+        "ws_h264_server listening on http://0.0.0.0:%d\n"
+        "  settings: fps=%d max_clients=%d jmuxer=embedded\n"
+        "  buffers:  pipe=%dKB sndbuf=%dKB nal=%dKB tx=%dKB drop_thresh=%dKB\n",
+        port, fps, MAX_CLIENTS,
+        PIPE_BUF_BYTES / 1024, SOCK_SNDBUF_BYTES / 1024,
+        NAL_BUF_SIZE / 1024, CLIENT_TX_BUF_SIZE / 1024,
+        CLIENT_DROP_THRESH / 1024);
 
     while (1) {
         struct pollfd pfds[2 + MAX_CLIENTS];
