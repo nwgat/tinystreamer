@@ -19,6 +19,7 @@
 #define HTTP_BUF_SIZE 2048
 #define PIPE_BUF_BYTES 262144
 #define SOCK_SNDBUF_BYTES 262144
+#define CLIENT_TX_BUF_SIZE (512 * 1024)
 
 /* --- Minimal SHA-1 (RFC 3174) for WebSocket Handshake --- */
 static inline uint32_t rol32(uint32_t v, int bits) {
@@ -107,7 +108,7 @@ static const char INDEX_HTML[] =
     "  }return -1;"
     "}"
     "function start(){"
-    "  const jmuxer=new JMuxer({node:'player',mode:'video',flushingTime:0,fps:30,debug:false});"
+    "  const jmuxer=new JMuxer({node:'player',mode:'video',flushingTime:50,fps:30,debug:false});"
     "  const proto=location.protocol==='https:'?'wss://':'ws://';"
     "  const ws=new WebSocket(proto+location.host+'/ws');"
     "  ws.binaryType='arraybuffer';"
@@ -134,7 +135,7 @@ static const char INDEX_HTML[] =
     "    else if(!gotKey){buf=buf.subarray(sps>=0?sps:last);}"
     "    if(buf.length>2097152){buf=new Uint8Array(0);gotKey=false;}"
     "  };"
-    "  ws.onclose=()=>{jmuxer.destroy();setTimeout(start,1000);};"
+    "  ws.onclose=()=>{jmuxer.destroy();setTimeout(start,200);};"
     "}"
     "start();"
     "</script></body></html>";
@@ -146,6 +147,9 @@ struct Client {
     enum ClientState state;
     char req[HTTP_BUF_SIZE];
     size_t req_len;
+    uint8_t *tx_buf;
+    size_t tx_head;
+    size_t tx_len;
 };
 
 static inline int set_nonblocking(int fd) {
@@ -155,9 +159,60 @@ static inline int set_nonblocking(int fd) {
 
 static void close_client(struct Client *c) {
     if (c->fd >= 0) close(c->fd);
+    free(c->tx_buf);
+    c->tx_buf = NULL;
+    c->tx_head = 0;
+    c->tx_len = 0;
     c->fd = -1;
     c->state = STATE_UNUSED;
     c->req_len = 0;
+}
+
+static void flush_client_tx(struct Client *c) {
+    while (c->tx_len > 0) {
+        ssize_t n = send(c->fd, c->tx_buf + c->tx_head, c->tx_len,
+                         MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) {
+            c->tx_head += (size_t)n;
+            c->tx_len -= (size_t)n;
+            if (c->tx_len == 0) c->tx_head = 0;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            break;
+        } else {
+            fprintf(stderr, "WebSocket viewer write error\n");
+            close_client(c);
+            break;
+        }
+    }
+}
+
+static void queue_client_tx(struct Client *c, const uint8_t *data, size_t len) {
+    if (c->tx_len == 0) {
+        ssize_t sent = send(c->fd, data, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (sent == (ssize_t)len) return;
+        if (sent < 0) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                fprintf(stderr, "WebSocket viewer write error\n");
+                close_client(c);
+                return;
+            }
+            sent = 0;
+        }
+        data += (size_t)sent;
+        len -= (size_t)sent;
+    }
+
+    if (len > CLIENT_TX_BUF_SIZE || c->tx_len + len > CLIENT_TX_BUF_SIZE) {
+        fprintf(stderr, "WebSocket viewer too slow, disconnecting\n");
+        close_client(c);
+        return;
+    }
+    if (c->tx_head > 0 && c->tx_head + c->tx_len + len > CLIENT_TX_BUF_SIZE) {
+        memmove(c->tx_buf, c->tx_buf + c->tx_head, c->tx_len);
+        c->tx_head = 0;
+    }
+    memcpy(c->tx_buf + c->tx_head + c->tx_len, data, len);
+    c->tx_len += len;
 }
 
 static void handle_http(struct Client *c) {
@@ -192,6 +247,11 @@ static void handle_http(struct Client *c) {
         char accept_b64[32];
         sha1((uint8_t *)combined, klen + 36, digest);
         base64_encode(digest, 20, accept_b64);
+
+        c->tx_buf = malloc(CLIENT_TX_BUF_SIZE);
+        if (!c->tx_buf) { close_client(c); return; }
+        c->tx_head = 0;
+        c->tx_len = 0;
 
         char resp[256];
         int rlen = snprintf(resp, sizeof(resp),
@@ -257,6 +317,7 @@ int main(int argc, char *argv[]) {
     }
 
     struct Client clients[MAX_CLIENTS];
+    memset(clients, 0, sizeof(clients));
     for (int i = 0; i < MAX_CLIENTS; i++) {
         clients[i].fd = -1;
         clients[i].state = STATE_UNUSED;
@@ -274,8 +335,10 @@ int main(int argc, char *argv[]) {
         int client_map[MAX_CLIENTS];
         for (int i = 0; i < MAX_CLIENTS; i++) {
             if (clients[i].state != STATE_UNUSED) {
+                short ev = POLLIN;
+                if (clients[i].tx_len > 0) ev |= POLLOUT;
                 client_map[nfds - 2] = i;
-                pfds[nfds++] = (struct pollfd){.fd = clients[i].fd, .events = POLLIN};
+                pfds[nfds++] = (struct pollfd){.fd = clients[i].fd, .events = ev};
             }
         }
 
@@ -309,7 +372,7 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        /* Handle HTTP handshakes and WebSocket disconnects */
+        /* Handle HTTP handshakes, WebSocket disconnects, and queued writes */
         for (int p = 2; p < nfds; p++) {
             int idx = client_map[p - 2];
             if (pfds[p].revents & (POLLIN | POLLHUP | POLLERR)) {
@@ -323,6 +386,9 @@ int main(int argc, char *argv[]) {
                         close_client(&clients[idx]);
                     }
                 }
+            }
+            if (clients[idx].state == STATE_WS && (pfds[p].revents & POLLOUT)) {
+                flush_client_tx(&clients[idx]);
             }
         }
 
@@ -350,13 +416,7 @@ int main(int argc, char *argv[]) {
 
             for (int i = 0; i < MAX_CLIENTS; i++) {
                 if (clients[i].state != STATE_WS) continue;
-                ssize_t sent = send(clients[i].fd, send_ptr, send_len, MSG_NOSIGNAL | MSG_DONTWAIT);
-                if (sent < 0) {
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                    close_client(&clients[i]);
-                } else if ((size_t)sent < send_len) {
-                    close_client(&clients[i]);
-                }
+                queue_client_tx(&clients[i], send_ptr, send_len);
             }
         }
     }
