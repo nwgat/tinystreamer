@@ -77,14 +77,15 @@ static void base64_encode(const uint8_t *in, size_t len, char *out) {
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     size_t i = 0, j = 0;
     while (i < len) {
-        uint32_t a = i < len ? in[i++] : 0;
-        uint32_t b = i < len ? in[i++] : 0;
-        uint32_t c = i < len ? in[i++] : 0;
+        size_t rem = len - i;
+        uint32_t a = in[i++];
+        uint32_t b = (rem > 1) ? in[i++] : 0;
+        uint32_t c = (rem > 2) ? in[i++] : 0;
         uint32_t t = (a << 16) | (b << 8) | c;
         out[j++] = tbl[(t >> 18) & 63];
         out[j++] = tbl[(t >> 12) & 63];
-        out[j++] = (i > len + 1) ? '=' : tbl[(t >> 6) & 63];
-        out[j++] = (i > len)     ? '=' : tbl[t & 63];
+        out[j++] = (rem > 1) ? tbl[(t >> 6) & 63] : '=';
+        out[j++] = (rem > 2) ? tbl[t & 63]        : '=';
     }
     out[j] = '\0';
 }
@@ -98,11 +99,39 @@ static const char INDEX_HTML[] =
     "<script src='https://cdn.jsdelivr.net/npm/jmuxer@2.0.5/dist/jmuxer.min.js'></script>"
     "</head><body><video id='player' autoplay muted playsinline></video>"
     "<script>"
+    "function findSC(a,from){"
+    "  for(let i=from;i<=a.length-4;i++){"
+    "    if(a[i]===0&&a[i+1]===0&&a[i+2]===0&&a[i+3]===1)return i;"
+    "  }return -1;"
+    "}"
     "function start(){"
     "  const jmuxer=new JMuxer({node:'player',mode:'video',flushingTime:0,fps:30,debug:false});"
-    "  const ws=new WebSocket('ws://'+location.host+'/ws');"
+    "  const proto=location.protocol==='https:'?'wss://':'ws://';"
+    "  const ws=new WebSocket(proto+location.host+'/ws');"
     "  ws.binaryType='arraybuffer';"
-    "  ws.onmessage=(e)=>{jmuxer.feed({video:new Uint8Array(e.data)});};"
+    "  let buf=new Uint8Array(0),gotKey=false;"
+    "  ws.onmessage=(e)=>{"
+    "    const chunk=new Uint8Array(e.data);"
+    "    const nextBuf=new Uint8Array(buf.length+chunk.length);"
+    "    nextBuf.set(buf);nextBuf.set(chunk,buf.length);buf=nextBuf;"
+    "    const first=findSC(buf,0);"
+    "    if(first<0){if(buf.length>3)buf=buf.slice(buf.length-3);return;}"
+    "    if(first>0)buf=buf.subarray(first);"
+    "    let pos=0,last=0,sps=-1,cut=-1;"
+    "    while(true){"
+    "      const nxt=findSC(buf,pos+4);"
+    "      if(nxt<0)break;"
+    "      const t=buf[pos+4]&0x1f;"
+    "      if(!gotKey){"
+    "        if(t===7&&sps<0)sps=pos;"
+    "        else if(t===5){gotKey=true;const st=sps>=0?sps:pos;jmuxer.feed({video:buf.slice(st,nxt)});buf=buf.subarray(nxt);pos=0;last=0;sps=-1;cut=-1;continue;}"
+    "      }else if(t===1||t===5){cut=nxt;}"
+    "      pos=nxt;last=nxt;"
+    "    }"
+    "    if(gotKey&&cut>0){jmuxer.feed({video:buf.slice(0,cut)});buf=buf.subarray(cut);}"
+    "    else if(!gotKey){buf=buf.subarray(sps>=0?sps:last);}"
+    "    if(buf.length>2097152){buf=new Uint8Array(0);gotKey=false;}"
+    "  };"
     "  ws.onclose=()=>{jmuxer.destroy();setTimeout(start,1000);};"
     "}"
     "start();"
@@ -145,7 +174,7 @@ static void handle_http(struct Client *c) {
     }
 
     if (strncmp(c->req, "GET /ws", 7) == 0) {
-        char *key_hdr = strstr(c->req, "Sec-WebSocket-Key:");
+        char *key_hdr = strcasestr(c->req, "Sec-WebSocket-Key:");
         if (!key_hdr) { close_client(c); return; }
         key_hdr += 18;
         while (*key_hdr == ' ') key_hdr++;
