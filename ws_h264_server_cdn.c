@@ -19,7 +19,7 @@
 #define NAL_BUF_SIZE (1024 * 1024)
 #define MAX_PARAM_SIZE 1024
 #define CLIENT_TX_BUF_SIZE (1024 * 1024)
-#define CLIENT_DROP_THRESH (256 * 1024)
+#define CLIENT_DROP_THRESH (512 * 1024)
 
 /* --- Minimal SHA-1 (RFC 3174) for WebSocket Handshake --- */
 static inline uint32_t rol32(uint32_t v, int bits) {
@@ -94,16 +94,19 @@ static void base64_encode(const uint8_t *in, size_t len, char *out) {
 }
 
 /* --- Embedded HTML Player (Uses JMuxer over WebSocket) --- */
-static const char INDEX_HTML[] =
+static const char INDEX_HTML_FMT[] =
     "<!DOCTYPE html><html><head><meta charset='utf-8'>"
     "<title>Pi Zero 2 W Stream</title>"
     "<style>body{margin:0;background:#000;display:flex;justify-content:center;"
-    "align-items:center;height:100vh}video{max-width:100%;max-height:100%}</style>"
+    "align-items:center;height:100vh}video{max-width:100%%;max-height:100%%}</style>"
     "<script src='https://cdn.jsdelivr.net/npm/jmuxer@2.0.5/dist/jmuxer.min.js'></script>"
     "</head><body><video id='player' autoplay muted playsinline></video>"
     "<script>"
+    "const v=document.getElementById('player');"
+    "setInterval(()=>{if(v.buffered.length){const end=v.buffered.end(v.buffered.length-1);"
+    "if(end-v.currentTime>0.5)v.currentTime=end-0.1;if(v.paused)v.play().catch(()=>{});}},500);"
     "function start(){"
-    "  const jmuxer=new JMuxer({node:'player',mode:'video',flushingTime:50,fps:30,debug:false});"
+    "  const jmuxer=new JMuxer({node:'player',mode:'video',flushingTime:50,fps:%d,debug:false});"
     "  const proto=location.protocol==='https:'?'wss://':'ws://';"
     "  const ws=new WebSocket(proto+location.host+'/ws');"
     "  ws.binaryType='arraybuffer';"
@@ -112,6 +115,8 @@ static const char INDEX_HTML[] =
     "}"
     "start();"
     "</script></body></html>";
+static char index_html[2048];
+static size_t index_html_len = 0;
 
 enum ClientState { STATE_UNUSED = 0, STATE_HTTP, STATE_WS };
 
@@ -338,15 +343,19 @@ static void handle_http(struct Client *c) {
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: text/html\r\n"
             "Content-Length: %zu\r\n"
-            "Connection: close\r\n\r\n", sizeof(INDEX_HTML) - 1);
+            "Connection: close\r\n\r\n", index_html_len);
         send(c->fd, hdr, (size_t)hlen, MSG_NOSIGNAL | MSG_DONTWAIT);
-        send(c->fd, INDEX_HTML, sizeof(INDEX_HTML) - 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+        send(c->fd, index_html, index_html_len, MSG_NOSIGNAL | MSG_DONTWAIT);
         close_client(c);
     }
 }
 
 int main(int argc, char *argv[]) {
     int port = (argc > 1) ? atoi(argv[1]) : 8080;
+    int fps = (argc > 2 && atoi(argv[2]) > 0) ? atoi(argv[2]) : 30;
+    int nhtml = snprintf(index_html, sizeof(index_html), INDEX_HTML_FMT, fps);
+    if (nhtml < 0 || (size_t)nhtml >= sizeof(index_html)) return 1;
+    index_html_len = (size_t)nhtml;
     signal(SIGPIPE, SIG_IGN);
 
     /* Increase stdin pipe buffer to reduce read() syscall frequency */
@@ -385,7 +394,7 @@ int main(int argc, char *argv[]) {
     /* 64-byte aligned buffer for cache-friendly DMA/memcpy inside kernel */
     static uint8_t nal_buf[NAL_BUF_SIZE] __attribute__((aligned(64)));
     size_t nal_buf_len = 0;
-    fprintf(stderr, "ws_h264_server listening on http://0.0.0.0:%d\n", port);
+    fprintf(stderr, "ws_h264_server listening on http://0.0.0.0:%d (fps=%d)\n", port, fps);
 
     while (1) {
         struct pollfd pfds[2 + MAX_CLIENTS];

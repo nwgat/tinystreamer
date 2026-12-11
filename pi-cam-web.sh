@@ -21,4 +21,4 @@ exec rpicam-vid -t 0 \
   --intra "$FPS" \
   --flush \
   -f \
-  -o - | /usr/local/bin/ws_h264_server "$PORT"
+  -o - | /usr/local/bin/ws_h264_server "$PORT" "$FPS"
