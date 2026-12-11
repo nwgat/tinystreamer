@@ -9,7 +9,7 @@ BITRATE=4500000
 PORT=8080
 
 # Replace -f with -n if running headless without an HDMI monitor
-exec libcamera-vid -t 0 \
+exec rpicam-vid -t 0 \
   --width "$WIDTH" \
   --height "$HEIGHT" \
   --framerate "$FPS" \

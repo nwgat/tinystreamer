@@ -24,9 +24,9 @@ apk add build-base
 gcc -O3 -mcpu=cortex-a53 -flto -s -Wall -Wextra -o /usr/local/bin/ws_h264_server ws_h264_server_cdn.c
 ```
 
-## Usage with `libcamera-vid` / `rpicam-vid`
+## Usage with `rpicam-vid`
 
-`libcamera-vid` is the older name for `rpicam-vid` and uses the exact same flags. You only need to swap the command name in your launcher script so it pipes raw H.264 into `/usr/local/bin/ws_h264_server`.
+Pipe raw H.264 output from `rpicam-vid` into `/usr/local/bin/ws_h264_server` (on older setups using `libcamera-vid`, the flags are identical).
 
 ### 1. Full Launcher Script (`/usr/local/bin/pi-cam-web.sh`)
 
@@ -44,7 +44,7 @@ BITRATE=4500000
 PORT=8080
 
 # Replace -f with -n if running headless without an HDMI monitor
-exec libcamera-vid -t 0 \
+exec rpicam-vid -t 0 \
   --width "$WIDTH" \
   --height "$HEIGHT" \
   --framerate "$FPS" \
@@ -77,7 +77,7 @@ To start automatically on Alpine Linux, install [`pi-cam-web.initd`](pi-cam-web.
 #!/sbin/openrc-run
 
 name="pi-cam-web"
-description="libcamera-vid HDMI display and WebSocket H.264 stream"
+description="rpicam-vid HDMI display and WebSocket H.264 stream"
 command="/usr/local/bin/pi-cam-web.sh"
 command_background=true
 pidfile="/run/${RC_SVCNAME}.pid"
