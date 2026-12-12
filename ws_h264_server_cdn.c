@@ -17,12 +17,12 @@
 
 #define MAX_CLIENTS 16
 #define HTTP_BUF_SIZE 2048
-#define PIPE_BUF_BYTES 262144
-#define SOCK_SNDBUF_BYTES 524288
-#define NAL_BUF_SIZE (1024 * 1024)
+#define PIPE_BUF_BYTES 1048576
+#define SOCK_SNDBUF_BYTES 1048576
+#define NAL_BUF_SIZE (2 * 1024 * 1024)
 #define MAX_PARAM_SIZE 1024
-#define CLIENT_TX_BUF_SIZE (2 * 1024 * 1024)
-#define CLIENT_DROP_THRESH (1024 * 1024)
+#define CLIENT_TX_BUF_SIZE (8 * 1024 * 1024)
+#define CLIENT_DROP_THRESH (4 * 1024 * 1024)
 
 static volatile sig_atomic_t g_running = 1;
 
@@ -116,18 +116,23 @@ static const char INDEX_HTML_FMT[] =
     "<style>body{margin:0;background:#000;display:flex;justify-content:center;"
     "align-items:center;height:100vh}video{max-width:100%%;max-height:100%%}</style>"
     "<script src='https://cdn.jsdelivr.net/npm/jmuxer@2.0.5/dist/jmuxer.min.js'></script>"
-    "</head><body><video id='player' autoplay muted playsinline></video>"
+    "</head><body><video id='player' muted playsinline></video>"
     "<script>"
     "const v=document.getElementById('player');"
-    "setInterval(()=>{if(v.buffered.length){const end=v.buffered.end(v.buffered.length-1);"
-    "if(end-v.currentTime>2.0)v.currentTime=end-0.5;if(v.paused)v.play().catch(()=>{});}},500);"
+    "let started=false;"
+    "setInterval(()=>{if(!v.buffered.length)return;const end=v.buffered.end(v.buffered.length-1);"
+    "const lag=end-v.currentTime;"
+    "if(!started){if(lag>=0.8){started=true;v.play().catch(()=>{});}return;}"
+    "if(lag>4.0)v.currentTime=end-1.2;"
+    "if(v.paused&&lag>=0.5)v.play().catch(()=>{});},250);"
     "function start(){"
-    "  const jmuxer=new JMuxer({node:'player',mode:'video',flushingTime:200,fps:%d,debug:false});"
+    "  started=false;"
+    "  const jmuxer=new JMuxer({node:'player',mode:'video',flushingTime:400,fps:%d,debug:false});"
     "  const proto=location.protocol==='https:'?'wss://':'ws://';"
     "  const ws=new WebSocket(proto+location.host+'/ws');"
     "  ws.binaryType='arraybuffer';"
     "  ws.onmessage=(e)=>{jmuxer.feed({video:new Uint8Array(e.data)});};"
-    "  ws.onclose=()=>{jmuxer.destroy();setTimeout(start,200);};"
+    "  ws.onclose=()=>{jmuxer.destroy();started=false;setTimeout(start,200);};"
     "}"
     "start();"
     "</script></body></html>";
