@@ -42,6 +42,8 @@ HEIGHT=1080
 FPS=30
 BITRATE=4500000
 PORT=8080
+# Optional: set a path (e.g. /tmp/stream.mkv) to record locally while streaming
+RECORD_FILE=""
 
 # Replace -f with -n if running headless without an HDMI monitor
 exec rpicam-vid -t 0 \
@@ -56,7 +58,7 @@ exec rpicam-vid -t 0 \
   --intra "$FPS" \
   --flush \
   -f \
-  -o - | /usr/local/bin/ws_h264_server "$PORT" "$FPS"
+  -o - | /usr/local/bin/ws_h264_server "$PORT" "$FPS" "$RECORD_FILE"
 ```
 
 Install, make it executable, and test it:
@@ -68,6 +70,21 @@ chmod +x /usr/local/bin/pi-cam-web.sh
 ```
 
 **Verification:** You should see `ws_h264_server listening on http://0.0.0.0:8080` in the terminal, live uncompressed video on your HDMI display, and the stream playing when you open `http://<pi-ip>:8080` in a browser.
+
+### Matroska (`.mkv`) Streaming & Local Recording
+
+`ws_h264_server` includes a minimal zero-dependency Matroska H.264 muxer (`mkv_mux.h`):
+
+- **Live HTTP stream (`/stream.mkv`)**: Open directly in VLC, `mpv`, `ffplay`, or OBS, or save remotely with `curl`:
+  ```sh
+  mpv http://<pi-ip>:8080/stream.mkv
+  ffplay -fflags nobuffer http://<pi-ip>:8080/stream.mkv
+  curl -o recording.mkv http://<pi-ip>:8080/stream.mkv
+  ```
+- **Local recording on the Pi**: Pass an output file as the 3rd argument (or set `RECORD_FILE` in `pi-cam-web.sh`):
+  ```sh
+  ... | /usr/local/bin/ws_h264_server 8080 30 /path/to/recording.mkv
+  ```
 
 ### 2. Optional: Auto-Start on Boot with OpenRC
 

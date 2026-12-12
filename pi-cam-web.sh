@@ -7,6 +7,8 @@ HEIGHT=1080
 FPS=30
 BITRATE=4500000
 PORT=8080
+# Optional: set a path (e.g. /tmp/stream.mkv) to record locally while streaming
+RECORD_FILE=""
 
 # Replace -f with -n if running headless without an HDMI monitor
 exec rpicam-vid -t 0 \
@@ -21,4 +23,4 @@ exec rpicam-vid -t 0 \
   --intra "$FPS" \
   --flush \
   -f \
-  -o - | /usr/local/bin/ws_h264_server "$PORT" "$FPS"
+  -o - | /usr/local/bin/ws_h264_server "$PORT" "$FPS" "$RECORD_FILE"

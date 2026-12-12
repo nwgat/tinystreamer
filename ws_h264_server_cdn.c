@@ -10,7 +10,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
+
+#include "mkv_mux.h"
 
 #define MAX_CLIENTS 16
 #define HTTP_BUF_SIZE 2048
@@ -20,6 +23,19 @@
 #define MAX_PARAM_SIZE 1024
 #define CLIENT_TX_BUF_SIZE (1024 * 1024)
 #define CLIENT_DROP_THRESH (512 * 1024)
+
+static volatile sig_atomic_t g_running = 1;
+
+static void on_signal(int sig) {
+    (void)sig;
+    g_running = 0;
+}
+
+static uint64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
 
 /* --- Minimal SHA-1 (RFC 3174) for WebSocket Handshake --- */
 static inline uint32_t rol32(uint32_t v, int bits) {
@@ -118,7 +134,7 @@ static const char INDEX_HTML_FMT[] =
 static char index_html[2048];
 static size_t index_html_len = 0;
 
-enum ClientState { STATE_UNUSED = 0, STATE_HTTP, STATE_WS };
+enum ClientState { STATE_UNUSED = 0, STATE_HTTP, STATE_WS, STATE_MKV };
 
 struct Client {
     int fd;
@@ -129,6 +145,16 @@ struct Client {
     size_t tx_head;
     size_t tx_len;
     int wait_keyframe;
+    int mkv_header_sent;
+    uint64_t mkv_t0_ms;
+    uint64_t mkv_cluster_ms;
+};
+
+struct MkvRecorder {
+    FILE *fp;
+    int header_sent;
+    uint64_t t0_ms;
+    uint64_t cluster_ms;
 };
 
 static inline int set_nonblocking(int fd) {
@@ -143,6 +169,9 @@ static void close_client(struct Client *c) {
     c->tx_head = 0;
     c->tx_len = 0;
     c->wait_keyframe = 0;
+    c->mkv_header_sent = 0;
+    c->mkv_t0_ms = 0;
+    c->mkv_cluster_ms = 0;
     c->fd = -1;
     c->state = STATE_UNUSED;
     c->req_len = 0;
@@ -159,7 +188,8 @@ static void flush_client_tx(struct Client *c) {
         } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             break;
         } else {
-            fprintf(stderr, "WebSocket viewer write error\n");
+            fprintf(stderr, "%s viewer write error\n",
+                    c->state == STATE_MKV ? "MKV" : "WebSocket");
             close_client(c);
             break;
         }
@@ -167,12 +197,14 @@ static void flush_client_tx(struct Client *c) {
 }
 
 static void queue_client_tx(struct Client *c, const uint8_t *data, size_t len) {
+    if (c->state == STATE_UNUSED || len == 0) return;
     if (c->tx_len == 0) {
         ssize_t sent = send(c->fd, data, len, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (sent == (ssize_t)len) return;
         if (sent < 0) {
             if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                fprintf(stderr, "WebSocket viewer write error\n");
+                fprintf(stderr, "%s viewer write error\n",
+                        c->state == STATE_MKV ? "MKV" : "WebSocket");
                 close_client(c);
                 return;
             }
@@ -240,6 +272,109 @@ static void broadcast_ws_frame(struct Client *clients, uint8_t *ws_buf,
     }
 }
 
+static void broadcast_mkv_frame(struct Client *clients, struct MkvRecorder *rec,
+                                const uint8_t *sps, size_t sps_len,
+                                const uint8_t *pps, size_t pps_len,
+                                const uint8_t *nal, size_t nal_len,
+                                int is_keyframe, uint64_t ts_ms, int fps) {
+    if (nal_len <= 4 || sps_len <= 4 || pps_len <= 4) return;
+    const uint8_t *raw_nal = nal + 4;
+    uint32_t raw_len = (uint32_t)(nal_len - 4);
+
+    static uint8_t mkv_hdr[2560];
+    size_t mkv_hdr_len = 0;
+
+    /* 1. Optional local .mkv file recording */
+    if (rec && rec->fp) {
+        if (!rec->header_sent) {
+            if (is_keyframe) {
+                mkv_hdr_len = mkv_build_header(mkv_hdr, sps, sps_len, pps, pps_len, fps);
+                if (mkv_hdr_len > 0) {
+                    fwrite(mkv_hdr, 1, mkv_hdr_len, rec->fp);
+                    rec->header_sent = 1;
+                    rec->t0_ms = ts_ms;
+                    rec->cluster_ms = 0;
+                }
+            }
+        }
+        if (rec->header_sent) {
+            uint64_t rel_ts = ts_ms - rec->t0_ms;
+            int64_t delta = (int64_t)(rel_ts - rec->cluster_ms);
+            if (is_keyframe || delta > 30000 || delta < 0) {
+                uint8_t cl[32];
+                rec->cluster_ms = rel_ts;
+                size_t cl_len = mkv_build_cluster(cl, rec->cluster_ms);
+                fwrite(cl, 1, cl_len, rec->fp);
+                delta = 0;
+            }
+            uint8_t sb[16];
+            size_t sb_len = mkv_build_simpleblock_hdr(sb, raw_len, (int16_t)delta, is_keyframe);
+            fwrite(sb, 1, sb_len, rec->fp);
+            fwrite(raw_nal, 1, raw_len, rec->fp);
+        }
+    }
+
+    /* 2. Live HTTP /stream.mkv clients */
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        struct Client *c = &clients[i];
+        if (c->state != STATE_MKV) continue;
+
+        if (is_keyframe) {
+            size_t hdr_need = 0;
+            if (!c->mkv_header_sent) {
+                if (mkv_hdr_len == 0) {
+                    mkv_hdr_len = mkv_build_header(mkv_hdr, sps, sps_len, pps, pps_len, fps);
+                }
+                if (mkv_hdr_len == 0) continue;
+                hdr_need = mkv_hdr_len;
+            }
+            uint64_t cluster_ts = c->mkv_header_sent ? (ts_ms - c->mkv_t0_ms) : 0;
+            uint8_t cl[32], sb[16];
+            size_t cl_len = mkv_build_cluster(cl, cluster_ts);
+            size_t sb_len = mkv_build_simpleblock_hdr(sb, raw_len, 0, 1);
+            size_t total = hdr_need + cl_len + sb_len + raw_len;
+
+            if (c->tx_len + total <= CLIENT_TX_BUF_SIZE) {
+                if (!c->mkv_header_sent) {
+                    c->mkv_t0_ms = ts_ms;
+                    c->mkv_header_sent = 1;
+                    queue_client_tx(c, mkv_hdr, mkv_hdr_len);
+                }
+                c->mkv_cluster_ms = cluster_ts;
+                c->wait_keyframe = 0;
+                queue_client_tx(c, cl, cl_len);
+                queue_client_tx(c, sb, sb_len);
+                queue_client_tx(c, raw_nal, raw_len);
+            } else {
+                c->wait_keyframe = 1;
+            }
+        } else {
+            if (c->wait_keyframe || !c->mkv_header_sent) continue;
+            uint64_t rel_ts = ts_ms - c->mkv_t0_ms;
+            int64_t delta = (int64_t)(rel_ts - c->mkv_cluster_ms);
+            uint8_t cl[32], sb[16];
+            size_t cl_len = 0;
+            if (delta > 30000 || delta < 0) {
+                cl_len = mkv_build_cluster(cl, rel_ts);
+                delta = 0;
+            }
+            size_t sb_len = mkv_build_simpleblock_hdr(sb, raw_len, (int16_t)delta, 0);
+            size_t total = cl_len + sb_len + raw_len;
+
+            if (c->tx_len + total > CLIENT_DROP_THRESH) {
+                c->wait_keyframe = 1;
+                continue;
+            }
+            if (cl_len > 0) {
+                c->mkv_cluster_ms = rel_ts;
+                queue_client_tx(c, cl, cl_len);
+            }
+            queue_client_tx(c, sb, sb_len);
+            queue_client_tx(c, raw_nal, raw_len);
+        }
+    }
+}
+
 static ssize_t find_start_code(const uint8_t *buf, size_t len, size_t from) {
     while (from + 4 <= len) {
         const uint8_t *p = memchr(buf + from, 0, len - from - 3);
@@ -253,7 +388,8 @@ static ssize_t find_start_code(const uint8_t *buf, size_t len, size_t from) {
     return -1;
 }
 
-static void process_nal(struct Client *clients, const uint8_t *nal, size_t nal_len) {
+static void process_nal(struct Client *clients, struct MkvRecorder *rec,
+                        const uint8_t *nal, size_t nal_len, int fps) {
     static uint8_t sps[MAX_PARAM_SIZE];
     static uint8_t pps[MAX_PARAM_SIZE];
     static size_t sps_len = 0;
@@ -277,15 +413,21 @@ static void process_nal(struct Client *clients, const uint8_t *nal, size_t nal_l
         if (sps_len == 0 || pps_len == 0) return;
         size_t total = sps_len + pps_len + nal_len;
         if (total > NAL_BUF_SIZE) return;
+        uint64_t ts_ms = now_ms();
         uint8_t *dst = ws_buf + 10;
         memcpy(dst, sps, sps_len);
         memcpy(dst + sps_len, pps, pps_len);
         memcpy(dst + sps_len + pps_len, nal, nal_len);
         broadcast_ws_frame(clients, ws_buf, total, 1);
+        broadcast_mkv_frame(clients, rec, sps, sps_len, pps, pps_len,
+                            nal, nal_len, 1, ts_ms, fps);
     } else if (nal_type == 1) {
         if (nal_len > NAL_BUF_SIZE) return;
+        uint64_t ts_ms = now_ms();
         memcpy(ws_buf + 10, nal, nal_len);
         broadcast_ws_frame(clients, ws_buf, nal_len, 0);
+        broadcast_mkv_frame(clients, rec, sps, sps_len, pps, pps_len,
+                            nal, nal_len, 0, ts_ms, fps);
     }
 }
 
@@ -337,6 +479,25 @@ static void handle_http(struct Client *c) {
         send(c->fd, resp, (size_t)rlen, MSG_NOSIGNAL | MSG_DONTWAIT);
         c->state = STATE_WS;
         fprintf(stderr, "WebSocket viewer connected\n");
+    } else if (strncmp(c->req, "GET /stream.mkv", 15) == 0) {
+        c->tx_buf = malloc(CLIENT_TX_BUF_SIZE);
+        if (!c->tx_buf) { close_client(c); return; }
+        c->tx_head = 0;
+        c->tx_len = 0;
+        c->wait_keyframe = 1;
+        c->mkv_header_sent = 0;
+        c->mkv_t0_ms = 0;
+        c->mkv_cluster_ms = 0;
+
+        char hdr[256];
+        int hlen = snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: video/x-matroska\r\n"
+            "Cache-Control: no-cache, no-store\r\n"
+            "Connection: close\r\n\r\n");
+        c->state = STATE_MKV;
+        queue_client_tx(c, (const uint8_t *)hdr, (size_t)hlen);
+        fprintf(stderr, "MKV viewer connected\n");
     } else {
         char hdr[256];
         int hlen = snprintf(hdr, sizeof(hdr),
@@ -353,10 +514,25 @@ static void handle_http(struct Client *c) {
 int main(int argc, char *argv[]) {
     int port = (argc > 1) ? atoi(argv[1]) : 8080;
     int fps = (argc > 2 && atoi(argv[2]) > 0) ? atoi(argv[2]) : 30;
+    const char *record_path = (argc > 3 && argv[3][0] != '\0') ? argv[3] : NULL;
+
     int nhtml = snprintf(index_html, sizeof(index_html), INDEX_HTML_FMT, fps);
     if (nhtml < 0 || (size_t)nhtml >= sizeof(index_html)) return 1;
     index_html_len = (size_t)nhtml;
+
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+
+    struct MkvRecorder rec = {0};
+    if (record_path) {
+        rec.fp = fopen(record_path, "wb");
+        if (!rec.fp) {
+            perror("fopen record.mkv");
+            return 1;
+        }
+        setvbuf(rec.fp, NULL, _IOFBF, 65536);
+    }
 
     /* Increase stdin pipe buffer to reduce read() syscall frequency */
     fcntl(STDIN_FILENO, F_SETPIPE_SZ, PIPE_BUF_BYTES);
@@ -365,6 +541,7 @@ int main(int argc, char *argv[]) {
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {
         perror("socket");
+        if (rec.fp) fclose(rec.fp);
         return 1;
     }
 
@@ -381,6 +558,7 @@ int main(int argc, char *argv[]) {
         listen(listen_fd, 8) < 0) {
         perror("bind/listen");
         close(listen_fd);
+        if (rec.fp) fclose(rec.fp);
         return 1;
     }
 
@@ -396,14 +574,15 @@ int main(int argc, char *argv[]) {
     size_t nal_buf_len = 0;
     fprintf(stderr,
         "ws_h264_server listening on http://0.0.0.0:%d\n"
-        "  settings: fps=%d max_clients=%d jmuxer=cdn\n"
-        "  buffers:  pipe=%dKB sndbuf=%dKB nal=%dKB tx=%dKB drop_thresh=%dKB\n",
-        port, fps, MAX_CLIENTS,
+        "  settings:  fps=%d max_clients=%d jmuxer=cdn record=%s\n"
+        "  endpoints: / (player), /ws (WebSocket H.264), /stream.mkv (Matroska H.264)\n"
+        "  buffers:   pipe=%dKB sndbuf=%dKB nal=%dKB tx=%dKB drop_thresh=%dKB\n",
+        port, fps, MAX_CLIENTS, record_path ? record_path : "off",
         PIPE_BUF_BYTES / 1024, SOCK_SNDBUF_BYTES / 1024,
         NAL_BUF_SIZE / 1024, CLIENT_TX_BUF_SIZE / 1024,
         CLIENT_DROP_THRESH / 1024);
 
-    while (1) {
+    while (g_running) {
         struct pollfd pfds[2 + MAX_CLIENTS];
         int nfds = 0;
         pfds[nfds++] = (struct pollfd){.fd = STDIN_FILENO, .events = POLLIN};
@@ -452,22 +631,24 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        /* Handle HTTP handshakes, WebSocket disconnects, and queued writes */
+        /* Handle HTTP handshakes, disconnects, and queued writes */
         for (int p = 2; p < nfds; p++) {
             int idx = client_map[p - 2];
             if (pfds[p].revents & (POLLIN | POLLHUP | POLLERR)) {
                 if (clients[idx].state == STATE_HTTP) {
                     handle_http(&clients[idx]);
-                } else if (clients[idx].state == STATE_WS) {
+                } else if (clients[idx].state == STATE_WS || clients[idx].state == STATE_MKV) {
                     uint8_t sink[256];
                     ssize_t r = recv(clients[idx].fd, sink, sizeof(sink), 0);
                     if (r <= 0 && !(r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
-                        fprintf(stderr, "WebSocket viewer disconnected\n");
+                        fprintf(stderr, "%s viewer disconnected\n",
+                                clients[idx].state == STATE_MKV ? "MKV" : "WebSocket");
                         close_client(&clients[idx]);
                     }
                 }
             }
-            if (clients[idx].state == STATE_WS && (pfds[p].revents & POLLOUT)) {
+            if ((clients[idx].state == STATE_WS || clients[idx].state == STATE_MKV) &&
+                (pfds[p].revents & POLLOUT)) {
                 flush_client_tx(&clients[idx]);
             }
         }
@@ -490,7 +671,7 @@ int main(int argc, char *argv[]) {
             } else {
                 ssize_t next;
                 while ((next = find_start_code(nal_buf, nal_buf_len, (size_t)s + 4)) >= 0) {
-                    process_nal(clients, nal_buf + s, (size_t)(next - s));
+                    process_nal(clients, &rec, nal_buf + s, (size_t)(next - s), fps);
                     s = next;
                 }
                 size_t rem = nal_buf_len - (size_t)s;
@@ -502,5 +683,9 @@ int main(int argc, char *argv[]) {
 
     for (int i = 0; i < MAX_CLIENTS; i++) close_client(&clients[i]);
     close(listen_fd);
+    if (rec.fp) {
+        fflush(rec.fp);
+        fclose(rec.fp);
+    }
     return 0;
 }
