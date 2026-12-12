@@ -18,11 +18,11 @@
 #define MAX_CLIENTS 16
 #define HTTP_BUF_SIZE 2048
 #define PIPE_BUF_BYTES 262144
-#define SOCK_SNDBUF_BYTES 262144
+#define SOCK_SNDBUF_BYTES 524288
 #define NAL_BUF_SIZE (1024 * 1024)
 #define MAX_PARAM_SIZE 1024
-#define CLIENT_TX_BUF_SIZE (1024 * 1024)
-#define CLIENT_DROP_THRESH (512 * 1024)
+#define CLIENT_TX_BUF_SIZE (2 * 1024 * 1024)
+#define CLIENT_DROP_THRESH (1024 * 1024)
 
 static volatile sig_atomic_t g_running = 1;
 
@@ -120,9 +120,9 @@ static const char INDEX_HTML_FMT[] =
     "<script>"
     "const v=document.getElementById('player');"
     "setInterval(()=>{if(v.buffered.length){const end=v.buffered.end(v.buffered.length-1);"
-    "if(end-v.currentTime>0.5)v.currentTime=end-0.1;if(v.paused)v.play().catch(()=>{});}},500);"
+    "if(end-v.currentTime>2.0)v.currentTime=end-0.5;if(v.paused)v.play().catch(()=>{});}},500);"
     "function start(){"
-    "  const jmuxer=new JMuxer({node:'player',mode:'video',flushingTime:50,fps:%d,debug:false});"
+    "  const jmuxer=new JMuxer({node:'player',mode:'video',flushingTime:200,fps:%d,debug:false});"
     "  const proto=location.protocol==='https:'?'wss://':'ws://';"
     "  const ws=new WebSocket(proto+location.host+'/ws');"
     "  ws.binaryType='arraybuffer';"

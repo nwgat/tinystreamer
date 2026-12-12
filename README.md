@@ -36,11 +36,11 @@ Install [`pi-cam-web.sh`](pi-cam-web.sh) to `/usr/local/bin/pi-cam-web.sh` to ou
 #!/bin/sh
 # /usr/local/bin/pi-cam-web.sh
 
-# Adjust for 720p (1280x720, 2500000) or 1080p (1920x1080, 4500000)
-WIDTH=1920
-HEIGHT=1080
-FPS=30
-BITRATE=4500000
+# Smooth Wi-Fi default: 720p25 @ 2 Mbps (or 1080p20 @ 2.5 Mbps: 1920x1080, FPS=20, BITRATE=2500000)
+WIDTH=1280
+HEIGHT=720
+FPS=25
+BITRATE=2000000
 PORT=8080
 # Optional: set a path (e.g. /tmp/stream.mkv) to record locally while streaming
 RECORD_FILE=""
@@ -52,10 +52,10 @@ exec rpicam-vid -t 0 \
   --framerate "$FPS" \
   --bitrate "$BITRATE" \
   --codec h264 \
-  --profile baseline \
+  --profile high \
   --level 4 \
   --inline \
-  --intra "$FPS" \
+  --intra "$((FPS * 2))" \
   --flush \
   -f \
   -o - | /usr/local/bin/ws_h264_server "$PORT" "$FPS" "$RECORD_FILE"
