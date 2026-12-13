@@ -7,8 +7,8 @@ HEIGHT=720
 FPS=25
 BITRATE=2000000
 PORT=8080
-# Optional: set a path (e.g. /tmp/stream.mkv) to record locally while streaming
-RECORD_FILE=""
+# Directory for web UI .mkv recordings (default: ./recordings), or a .mkv file to auto-record on start
+RECORD_TARGET="/var/lib/tinystreamer/recordings"
 
 # Replace -f with -n if running headless without an HDMI monitor
 exec rpicam-vid -t 0 \
@@ -23,4 +23,4 @@ exec rpicam-vid -t 0 \
   --intra "$((FPS * 2))" \
   --flush \
   -f \
-  -o - | /usr/local/bin/ws_h264_server "$PORT" "$FPS" "$RECORD_FILE"
+  -o - | /usr/local/bin/ws_h264_server "$PORT" "$FPS" "$RECORD_TARGET"
