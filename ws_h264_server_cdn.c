@@ -24,6 +24,8 @@
 #define MAX_PARAM_SIZE 1024
 #define CLIENT_TX_BUF_SIZE (8 * 1024 * 1024)
 #define CLIENT_DROP_THRESH (4 * 1024 * 1024)
+#define LOW_LAT_DROP_THRESH (64 * 1024)
+#define LOW_LAT_NOTSENT_LOWAT 16384
 #define FILE_SEND_CHUNK 65536
 
 static volatile sig_atomic_t g_running = 1;
@@ -163,10 +165,20 @@ static const char INDEX_HTML_FMT[] =
     "syncLL();"
     "setInterval(()=>{if(!v.buffered.length)return;const end=v.buffered.end(v.buffered.length-1);"
     "const lag=end-v.currentTime;"
-    "const pre=lowLat?0.05:0.8,maxLag=lowLat?0.6:4.0,keep=lowLat?0.15:1.2,res=lowLat?0.05:0.5;"
-    "if(!started){if(lag>=pre){started=true;if(!userPaused)v.play().catch(()=>{});}return;}"
-    "if(!userPaused&&lag>maxLag)v.currentTime=end-keep;"
-    "if(!userPaused&&v.paused&&lag>=res)v.play().catch(()=>{});},200);"
+    "if(lowLat){"
+    "  if(!started){started=true;if(!userPaused)v.play().catch(()=>{});return;}"
+    "  if(!userPaused){"
+    "    if(lag>0.35){v.currentTime=end-0.04;v.playbackRate=1;}"
+    "    else if(lag>0.12){v.playbackRate=1.08;}"
+    "    else{v.playbackRate=1;}"
+    "    if(v.paused)v.play().catch(()=>{});"
+    "  }"
+    "}else{"
+    "  v.playbackRate=1;"
+    "  if(!started){if(lag>=0.8){started=true;if(!userPaused)v.play().catch(()=>{});}return;}"
+    "  if(!userPaused&&lag>4.0)v.currentTime=end-1.2;"
+    "  if(!userPaused&&v.paused&&lag>=0.5)v.play().catch(()=>{});"
+    "}},100);"
     "function fmtSz(b){if(b<1024)return b+' B';if(b<1048576)return (b/1024).toFixed(1)+' KB';"
     "return (b/1048576).toFixed(1)+' MB';}"
     "const hint=\"<div class='hint'>Z: Low Latency &middot; S: Snap &middot; R: Record &middot; M: Menu &middot; F: Fullscreen &middot; Space: Pause &middot; L: Live</div>\";"
@@ -200,7 +212,7 @@ static const char INDEX_HTML_FMT[] =
     "}"
     "function toggleMenu(){menu.classList.toggle('open');if(menu.classList.contains('open'))refresh();}"
     "function toggleLL(){"
-    "  lowLat=!lowLat;localStorage.setItem('ll',lowLat?'1':'0');syncLL();"
+    "  lowLat=!lowLat;localStorage.setItem('ll',lowLat?'1':'0');syncLL();v.playbackRate=1;"
     "  if(reconn){clearTimeout(reconn);reconn=null;}"
     "  if(ws){ws.onclose=null;ws.close();ws=null;}"
     "  if(jmuxer){jmuxer.destroy();jmuxer=null;}"
@@ -224,15 +236,15 @@ static const char INDEX_HTML_FMT[] =
     "  else if(c==='KeyM'||k==='m'){e.preventDefault();toggleMenu();}"
     "  else if(c==='KeyF'||k==='f'){e.preventDefault();document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen().catch(()=>{});}"
     "  else if(c==='Space'){e.preventDefault();if(v.paused){userPaused=false;v.play().catch(()=>{});}else{userPaused=true;v.pause();}}"
-    "  else if(c==='KeyL'||k==='l'){e.preventDefault();userPaused=false;if(v.buffered.length)v.currentTime=v.buffered.end(v.buffered.length-1)-(lowLat?0.15:0.5);v.play().catch(()=>{});}"
+    "  else if(c==='KeyL'||k==='l'){e.preventDefault();userPaused=false;v.playbackRate=1;if(v.buffered.length)v.currentTime=v.buffered.end(v.buffered.length-1)-(lowLat?0.04:0.5);v.play().catch(()=>{});}"
     "  else if(c==='Escape'&&menu.classList.contains('open')){menu.classList.remove('open');}"
     "},true);"
     "setInterval(()=>{if(recording||menu.classList.contains('open'))refresh();},3000);"
     "function start(){"
-    "  started=false;"
-    "  jmuxer=new JMuxer({node:'player',mode:'video',flushingTime:lowLat?40:400,fps:%d,debug:false});"
+    "  started=false;v.playbackRate=1;"
+    "  jmuxer=new JMuxer({node:'player',mode:'video',flushingTime:lowLat?0:400,fps:%d,debug:false});"
     "  const proto=location.protocol==='https:'?'wss://':'ws://';"
-    "  ws=new WebSocket(proto+location.host+'/ws');"
+    "  ws=new WebSocket(proto+location.host+(lowLat?'/ws?ll=1':'/ws'));"
     "  ws.binaryType='arraybuffer';"
     "  ws.onmessage=(e)=>{if(jmuxer)jmuxer.feed({video:new Uint8Array(e.data)});};"
     "  ws.onclose=()=>{if(jmuxer){jmuxer.destroy();jmuxer=null;}started=false;reconn=setTimeout(start,200);};"
@@ -253,6 +265,7 @@ struct Client {
     size_t tx_head;
     size_t tx_len;
     int wait_keyframe;
+    int low_latency;
     int mkv_header_sent;
     uint64_t mkv_t0_ms;
     uint64_t mkv_cluster_ms;
@@ -273,6 +286,7 @@ static void close_client(struct Client *c) {
     c->tx_head = 0;
     c->tx_len = 0;
     c->wait_keyframe = 0;
+    c->low_latency = 0;
     c->mkv_header_sent = 0;
     c->mkv_t0_ms = 0;
     c->mkv_cluster_ms = 0;
@@ -394,7 +408,8 @@ static void broadcast_ws_frame(struct Client *clients, uint8_t *ws_buf,
             }
         } else {
             if (c->wait_keyframe) continue;
-            if (c->tx_len + send_len > CLIENT_DROP_THRESH) {
+            size_t drop_thresh = c->low_latency ? LOW_LAT_DROP_THRESH : CLIENT_DROP_THRESH;
+            if (c->tx_len + send_len > drop_thresh) {
                 c->wait_keyframe = 1;
                 continue;
             }
@@ -633,6 +648,17 @@ static void handle_http(struct Client *c, struct MkvRecorder *rec) {
         c->tx_head = 0;
         c->tx_len = 0;
         c->wait_keyframe = 1;
+        c->low_latency = (strncmp(c->req, "GET /ws?ll=1", 12) == 0);
+        if (c->low_latency) {
+            int ll_sndbuf = 65536;
+            int tos = 0x10; /* IPTOS_LOWDELAY */
+            setsockopt(c->fd, SOL_SOCKET, SO_SNDBUF, &ll_sndbuf, sizeof(ll_sndbuf));
+            setsockopt(c->fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+#ifdef TCP_NOTSENT_LOWAT
+            int lowat = LOW_LAT_NOTSENT_LOWAT;
+            setsockopt(c->fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, sizeof(lowat));
+#endif
+        }
 
         char resp[256];
         int rlen = snprintf(resp, sizeof(resp),
@@ -642,7 +668,8 @@ static void handle_http(struct Client *c, struct MkvRecorder *rec) {
             "Sec-WebSocket-Accept: %s\r\n\r\n", accept_b64);
         send(c->fd, resp, (size_t)rlen, MSG_NOSIGNAL | MSG_DONTWAIT);
         c->state = STATE_WS;
-        fprintf(stderr, "WebSocket viewer connected\n");
+        fprintf(stderr, "WebSocket viewer connected%s\n",
+                c->low_latency ? " (low-latency)" : "");
     } else if (strncmp(c->req, "GET /stream.mkv", 15) == 0) {
         c->tx_buf = malloc(CLIENT_TX_BUF_SIZE);
         if (!c->tx_buf) { close_client(c); return; }
