@@ -84,8 +84,8 @@ chmod +x /usr/local/bin/pi-cam-web.sh
 
 `ws_h264_server` includes a minimal zero-dependency Matroska H.264 muxer (`mkv_mux.h`):
 
-- **Web UI Record Button & Recordings Menu (`/`)**: Click **● Record / ■ Stop** in the top-right bar to record `.mkv` files on the Pi (`rec_YYYYMMDD_HHMMSS.mkv`), and open **Recordings** to view file sizes, download `.mkv` files (streamed non-blocking via `sendfile`), or delete old recordings.
-- **Keyboard shortcuts**: `R` (Record/Stop), `M` (Recordings menu), `F` (Fullscreen), `Space` (Play/Pause), `L` (Jump to live), `Esc` (Close menu).
+- **Web UI Controls (`/`)**: Click **📷 Snap** to save a full-resolution PNG screenshot (`snap_YYYYMMDD_HHMMSS.png`), **● Record / ■ Stop** to record `.mkv` files on the Pi (`rec_YYYYMMDD_HHMMSS.mkv`), and **Recordings** to view file sizes, download `.mkv` files (streamed non-blocking via `sendfile`), or delete old recordings.
+- **Keyboard shortcuts**: `S` (Screenshot), `R` (Record/Stop), `M` (Recordings menu), `F` (Fullscreen), `Space` (Play/Pause), `L` (Jump to live), `Esc` (Close menu).
 - **Live HTTP stream (`/stream.mkv`)**: Open directly in VLC, `mpv`, `ffplay`, or OBS, or save remotely with `curl`:
   ```sh
   mpv http://<pi-ip>:8080/stream.mkv
