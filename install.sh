@@ -46,10 +46,13 @@ else
     SRC="ws_h264_server_cdn.c"
 fi
 
-# 3. Stop running service before replacing binary (avoids ETXTBSY)
+# 3. Stop running service and clean up any orphaned processes before replacing binary
 if command -v rc-service >/dev/null 2>&1 && [ -x /etc/init.d/pi-cam-web ]; then
     rc-service pi-cam-web stop 2>/dev/null || true
+    rc-service pi-cam-web zap 2>/dev/null || true
 fi
+killall ws_h264_server rpicam-vid 2>/dev/null || true
+sleep 1
 
 # 4. Compile ws_h264_server
 mkdir -p /usr/local/bin /var/lib/tinystreamer/recordings
