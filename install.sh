@@ -72,6 +72,15 @@ echo "Installing /etc/init.d/pi-cam-web..."
 cp "$SCRIPT_DIR/pi-cam-web.initd" /etc/init.d/pi-cam-web
 chmod 755 /etc/init.d/pi-cam-web
 
+mkdir -p /etc/conf.d
+if [ ! -f /etc/conf.d/pi-cam-web ]; then
+    echo "Installing default /etc/conf.d/pi-cam-web..."
+    cp "$SCRIPT_DIR/pi-cam-web.conf" /etc/conf.d/pi-cam-web
+    chmod 644 /etc/conf.d/pi-cam-web
+else
+    echo "Keeping existing /etc/conf.d/pi-cam-web."
+fi
+
 # 6. Enable and start OpenRC service
 if command -v rc-update >/dev/null 2>&1 && command -v rc-service >/dev/null 2>&1; then
     rc-update add pi-cam-web default

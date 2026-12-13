@@ -84,8 +84,13 @@ chmod +x /usr/local/bin/pi-cam-web.sh
 
 `ws_h264_server` includes a minimal zero-dependency Matroska H.264 muxer (`mkv_mux.h`):
 
-- **Web UI Controls (`/`)**: Click **📷 Snap** to save a full-resolution PNG screenshot (`snap_YYYYMMDD_HHMMSS.png`), **● Record / ■ Stop** to record `.mkv` files on the Pi (`rec_YYYYMMDD_HHMMSS.mkv`), and **Recordings** to view file sizes, download `.mkv` files (streamed non-blocking via `sendfile`), or delete old recordings.
-- **Keyboard shortcuts**: `S` (Screenshot), `R` (Record/Stop), `M` (Recordings menu), `F` (Fullscreen), `Space` (Play/Pause), `L` (Jump to live), `Esc` (Close menu).
+- **Web UI Controls (`/`)**:
+  - **⚡ Low Latency / Smooth** (`Z` shortcut, saved in `localStorage`) — switches between low-latency (`flushingTime: 40ms`, 50 ms start, 150 ms live cushion) and smooth buffered playback (`flushingTime: 400ms`, 0.8 s pre-buffer, 1.2 s cushion).
+  - **📷 Snap** (`S` shortcut) — saves a full-resolution PNG screenshot (`snap_YYYYMMDD_HHMMSS.png`).
+  - **● Record / ■ Stop** (`R` shortcut) — records `.mkv` files on the Pi (`rec_YYYYMMDD_HHMMSS.mkv`).
+  - **Recordings** (`M` shortcut) — lists saved `.mkv` files with sizes, non-blocking `sendfile` download links, and delete buttons.
+- **Keyboard shortcuts**: `Z` (Low Latency / Smooth), `S` (Screenshot), `R` (Record/Stop), `M` (Recordings menu), `F` (Fullscreen), `Space` (Play/Pause), `L` (Jump to live), `Esc` (Close menu).
+- **Encode settings (`/etc/conf.d/pi-cam-web`)**: Edit `/etc/conf.d/pi-cam-web` (installed from [`pi-cam-web.conf`](pi-cam-web.conf) and preserved across `install.sh` upgrades) to choose a `PRESET` (`balanced`, `low-latency`, `1080p`) or override `WIDTH`, `HEIGHT`, `FPS`, `BITRATE`, `PROFILE`, `LEVEL`, `INTRA`, `DENOISE`, `PREVIEW`, `PORT`, or `RECORD_TARGET`, then run `rc-service pi-cam-web restart`.
 - **Live HTTP stream (`/stream.mkv`)**: Open directly in VLC, `mpv`, `ffplay`, or OBS, or save remotely with `curl`:
   ```sh
   mpv http://<pi-ip>:8080/stream.mkv
