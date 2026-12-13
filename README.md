@@ -2,6 +2,15 @@
 
 Minimal C WebSocket server that reads raw H.264 from `stdin` and broadcasts it as binary WebSocket frames to browser viewers using [JMuxer](https://github.com/samirkumardas/jmuxer).
 
+## Quick Install (Alpine Linux)
+
+Run [`install.sh`](install.sh) as root to install build dependencies, generate `jmuxer_js.h`, compile `/usr/local/bin/ws_h264_server`, install `/usr/local/bin/pi-cam-web.sh` and `/etc/init.d/pi-cam-web`, and enable/start the OpenRC service:
+
+```sh
+sh install.sh        # Self-contained offline build (default)
+sh install.sh --cdn  # CDN build (loads JMuxer from jsDelivr)
+```
+
 ## Build
 
 ### Self-contained / Offline (`ws_h264_server.c`)
