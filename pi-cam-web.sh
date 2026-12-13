@@ -36,7 +36,23 @@ RECORD_TARGET="${RECORD_TARGET:-/var/lib/tinystreamer/recordings}"
 
 echo "rpicam-vid: preset=$PRESET ${WIDTH}x${HEIGHT}@${FPS}fps bitrate=$BITRATE profile=$PROFILE level=$LEVEL intra=$INTRA denoise=$DENOISE preview=$PREVIEW" >&2
 
-exec rpicam-vid -t 0 \
+# Use a FIFO and track both child PIDs so OpenRC status stays 'started' and
+# stop/restart cleanly terminates both rpicam-vid and ws_h264_server.
+FIFO=$(mktemp -u /tmp/pi-cam-web.XXXXXX)
+mkfifo "$FIFO"
+CAM_PID=""
+SRV_PID=""
+cleanup() {
+  [ -n "$SRV_PID" ] && kill "$SRV_PID" 2>/dev/null || true
+  [ -n "$CAM_PID" ] && kill "$CAM_PID" 2>/dev/null || true
+  [ -n "$SRV_PID" ] && wait "$SRV_PID" 2>/dev/null || true
+  [ -n "$CAM_PID" ] && wait "$CAM_PID" 2>/dev/null || true
+  rm -f "$FIFO"
+}
+trap 'cleanup; exit 0' INT TERM
+trap cleanup EXIT
+
+rpicam-vid -t 0 -v 0 \
   --width "$WIDTH" \
   --height "$HEIGHT" \
   --framerate "$FPS" \
@@ -49,4 +65,10 @@ exec rpicam-vid -t 0 \
   --denoise "$DENOISE" \
   --flush \
   "$PREVIEW" \
-  -o - | /usr/local/bin/ws_h264_server "$PORT" "$FPS" "$RECORD_TARGET"
+  -o - > "$FIFO" &
+CAM_PID=$!
+
+/usr/local/bin/ws_h264_server "$PORT" "$FPS" "$RECORD_TARGET" < "$FIFO" &
+SRV_PID=$!
+
+wait "$SRV_PID"
