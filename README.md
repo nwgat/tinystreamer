@@ -85,7 +85,7 @@ chmod +x /usr/local/bin/pi-cam-web.sh
 `ws_h264_server` includes a minimal zero-dependency Matroska H.264 muxer (`mkv_mux.h`):
 
 - **Web UI Controls (`/`)**:
-  - **⚡ Low Latency / Smooth** (`Z` shortcut, saved in `localStorage`) — switches between low-latency (`flushingTime: 40ms`, 50 ms start, 150 ms live cushion) and smooth buffered playback (`flushingTime: 400ms`, 0.8 s pre-buffer, 1.2 s cushion).
+  - **⚡ Low Latency / Smooth** (`Z` shortcut, saved in `localStorage`) — Low Latency uses `flushingTime: 0`, instant playback, gentle `1.08×` playback-rate catchup (`> 120 ms`), hard snap (`> 350 ms` → `40 ms`), plus server-side `/ws?ll=1` tuning (`TCP_NOTSENT_LOWAT=16KB`, `SO_SNDBUF=64KB`, `IPTOS_LOWDELAY`, and `64 KB` drop threshold); Smooth uses `flushingTime: 400ms`, 0.8 s pre-buffer, and 1.2 s cushion.
   - **📷 Snap** (`S` shortcut) — saves a full-resolution PNG screenshot (`snap_YYYYMMDD_HHMMSS.png`).
   - **● Record / ■ Stop** (`R` shortcut) — records `.mkv` files on the Pi (`rec_YYYYMMDD_HHMMSS.mkv`).
   - **Recordings** (`M` shortcut) — lists saved `.mkv` files with sizes, non-blocking `sendfile` download links, and delete buttons.
