@@ -1,9 +1,15 @@
 #ifndef MKV_MUX_H
 #define MKV_MUX_H
 
+#include <ctype.h>
+#include <dirent.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 
 /* --- Minimal H.264 SPS Width/Height Parser (handles 00 00 03 RBSP) --- */
 struct SpsBitReader {
@@ -299,6 +305,176 @@ static size_t mkv_build_simpleblock_hdr(uint8_t *out, uint32_t raw_nal_len,
     out[n++] = (uint8_t)((raw_nal_len >> 16) & 0xFF);
     out[n++] = (uint8_t)((raw_nal_len >> 8) & 0xFF);
     out[n++] = (uint8_t)(raw_nal_len & 0xFF);
+    return n;
+}
+
+/* --- Server-side .mkv Recording Manager --- */
+struct MkvRecorder {
+    FILE *fp;
+    int header_sent;
+    uint64_t t0_ms;
+    uint64_t cluster_ms;
+    char dir[256];
+    char active_name[128];
+};
+
+static int mkv_ends_with_mkv(const char *s) {
+    size_t len = strlen(s);
+    return len > 4 && strcmp(s + len - 4, ".mkv") == 0;
+}
+
+static int mkv_is_safe_name(const char *name) {
+    if (!name || !name[0] || name[0] == '.') return 0;
+    size_t len = strlen(name);
+    if (len < 5 || len >= 120 || !mkv_ends_with_mkv(name)) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)name[i];
+        if (!isalnum(ch) && ch != '_' && ch != '-' && ch != '.') return 0;
+        if (ch == '.' && i + 1 < len && name[i + 1] == '.') return 0;
+    }
+    return 1;
+}
+
+static int mkv_rec_open_path(struct MkvRecorder *rec, const char *path, const char *name) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) {
+        perror("fopen record.mkv");
+        return -1;
+    }
+    setvbuf(fp, NULL, _IOFBF, 65536);
+    rec->fp = fp;
+    rec->header_sent = 0;
+    rec->t0_ms = 0;
+    rec->cluster_ms = 0;
+    snprintf(rec->active_name, sizeof(rec->active_name), "%s", name);
+    fprintf(stderr, "Recording started: %s\n", path);
+    return 0;
+}
+
+static void mkv_mkdir_p(const char *dir) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s", dir);
+    size_t len = strlen(tmp);
+    while (len > 1 && tmp[len - 1] == '/') tmp[--len] = '\0';
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+    mkdir(tmp, 0755);
+}
+
+static int mkv_rec_init(struct MkvRecorder *rec, const char *arg) {
+    memset(rec, 0, sizeof(*rec));
+    if (!arg || !arg[0]) {
+        snprintf(rec->dir, sizeof(rec->dir), "recordings");
+        mkv_mkdir_p(rec->dir);
+        return 0;
+    }
+    if (mkv_ends_with_mkv(arg)) {
+        const char *slash = strrchr(arg, '/');
+        if (slash && slash > arg) {
+            size_t dlen = (size_t)(slash - arg);
+            if (dlen >= sizeof(rec->dir)) dlen = sizeof(rec->dir) - 1;
+            memcpy(rec->dir, arg, dlen);
+            rec->dir[dlen] = '\0';
+            mkv_mkdir_p(rec->dir);
+            return mkv_rec_open_path(rec, arg, slash + 1);
+        } else {
+            snprintf(rec->dir, sizeof(rec->dir), ".");
+            return mkv_rec_open_path(rec, arg, slash ? slash + 1 : arg);
+        }
+    }
+    snprintf(rec->dir, sizeof(rec->dir), "%s", arg);
+    size_t dlen = strlen(rec->dir);
+    while (dlen > 1 && rec->dir[dlen - 1] == '/') rec->dir[--dlen] = '\0';
+    mkv_mkdir_p(rec->dir);
+    return 0;
+}
+
+static int mkv_rec_start(struct MkvRecorder *rec) {
+    if (rec->fp) return 0;
+    mkv_mkdir_p(rec->dir);
+    time_t now = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    char name[64];
+    snprintf(name, sizeof(name), "rec_%04d%02d%02d_%02d%02d%02d.mkv",
+             tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+             tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
+    char path[400];
+    snprintf(path, sizeof(path), "%s/%s", rec->dir, name);
+    return mkv_rec_open_path(rec, path, name);
+}
+
+static void mkv_rec_stop(struct MkvRecorder *rec) {
+    if (!rec->fp) return;
+    fflush(rec->fp);
+    fclose(rec->fp);
+    rec->fp = NULL;
+    fprintf(stderr, "Recording stopped: %s\n", rec->active_name);
+    rec->active_name[0] = '\0';
+    rec->header_sent = 0;
+    rec->t0_ms = 0;
+    rec->cluster_ms = 0;
+}
+
+struct MkvFileEntry {
+    char name[128];
+    uint64_t size;
+    time_t mtime;
+};
+
+static int mkv_entry_cmp(const void *a, const void *b) {
+    const struct MkvFileEntry *ea = (const struct MkvFileEntry *)a;
+    const struct MkvFileEntry *eb = (const struct MkvFileEntry *)b;
+    if (eb->mtime != ea->mtime) return (eb->mtime > ea->mtime) ? 1 : -1;
+    return strcmp(eb->name, ea->name);
+}
+
+static size_t mkv_list_json(struct MkvRecorder *rec, char *out, size_t out_sz) {
+    if (rec->fp) fflush(rec->fp);
+    struct MkvFileEntry entries[128];
+    size_t count = 0;
+
+    DIR *d = opendir(rec->dir);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL && count < 128) {
+            if (!mkv_is_safe_name(de->d_name)) continue;
+            char path[400];
+            snprintf(path, sizeof(path), "%s/%s", rec->dir, de->d_name);
+            struct stat st;
+            if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+                snprintf(entries[count].name, sizeof(entries[count].name), "%s", de->d_name);
+                entries[count].size = (uint64_t)st.st_size;
+                entries[count].mtime = st.st_mtime;
+                count++;
+            }
+        }
+        closedir(d);
+    }
+    if (count > 1) qsort(entries, count, sizeof(entries[0]), mkv_entry_cmp);
+
+    size_t n = 0;
+    int r = snprintf(out + n, out_sz - n,
+                     "{\"recording\":%s,\"active\":\"%s\",\"files\":[",
+                     rec->fp ? "true" : "false",
+                     rec->fp ? rec->active_name : "");
+    if (r < 0 || (size_t)r >= out_sz - n) return 0;
+    n += (size_t)r;
+
+    for (size_t i = 0; i < count; i++) {
+        r = snprintf(out + n, out_sz - n, "%s{\"name\":\"%s\",\"size\":%llu}",
+                     i ? "," : "", entries[i].name,
+                     (unsigned long long)entries[i].size);
+        if (r < 0 || (size_t)r + 4 >= out_sz - n) break;
+        n += (size_t)r;
+    }
+    r = snprintf(out + n, out_sz - n, "]}");
+    if (r > 0 && (size_t)r < out_sz - n) n += (size_t)r;
     return n;
 }
 

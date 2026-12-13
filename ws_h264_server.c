@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -24,6 +25,7 @@
 #define MAX_PARAM_SIZE 1024
 #define CLIENT_TX_BUF_SIZE (8 * 1024 * 1024)
 #define CLIENT_DROP_THRESH (4 * 1024 * 1024)
+#define FILE_SEND_CHUNK 65536
 
 static volatile sig_atomic_t g_running = 1;
 
@@ -114,18 +116,90 @@ static void base64_encode(const uint8_t *in, size_t len, char *out) {
 static const char INDEX_HTML_FMT[] =
     "<!DOCTYPE html><html><head><meta charset='utf-8'>"
     "<title>Pi Zero 2 W Stream</title>"
-    "<style>body{margin:0;background:#000;display:flex;justify-content:center;"
-    "align-items:center;height:100vh}video{max-width:100%%;max-height:100%%}</style>"
+    "<style>"
+    "body{margin:0;background:#000;color:#fff;font:14px/1.4 system-ui,sans-serif;"
+    "display:flex;justify-content:center;align-items:center;height:100vh;overflow:hidden}"
+    "video{max-width:100%%;max-height:100%%}"
+    "#bar{position:fixed;top:12px;right:12px;display:flex;gap:8px;z-index:10}"
+    "button{background:rgba(20,20,20,.82);color:#fff;border:1px solid rgba(255,255,255,.22);"
+    "border-radius:8px;padding:7px 12px;cursor:pointer;font:inherit;backdrop-filter:blur(6px)}"
+    "button:hover{background:rgba(45,45,45,.9)}"
+    "#rec.on{background:#c62828;border-color:#ff6b6b}"
+    "#menu{position:fixed;top:54px;right:12px;width:320px;max-height:70vh;overflow:auto;"
+    "background:rgba(18,18,18,.94);border:1px solid rgba(255,255,255,.18);border-radius:10px;"
+    "padding:8px;display:none;z-index:10;backdrop-filter:blur(8px)}"
+    "#menu.open{display:block}"
+    ".row{display:flex;align-items:center;gap:8px;padding:6px 4px;"
+    "border-bottom:1px solid rgba(255,255,255,.08)}"
+    ".row:last-child{border-bottom:none}"
+    ".name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}"
+    ".sz{color:#aaa;font-size:12px;white-space:nowrap}"
+    "a.dl{color:#64b5f6;text-decoration:none;font-size:13px;white-space:nowrap}"
+    "a.dl:hover{text-decoration:underline}"
+    ".del{padding:2px 7px;font-size:12px;border-radius:6px;color:#ef9a9a}"
+    ".empty{color:#888;padding:12px;text-align:center;font-size:13px}"
+    ".hint{color:#888;font-size:11px;text-align:center;padding:6px 4px 2px;"
+    "border-top:1px solid rgba(255,255,255,.08);margin-top:4px}"
+    "</style>"
     "<script src='/jmuxer.min.js'></script>"
     "</head><body><video id='player' muted playsinline></video>"
+    "<div id='bar'>"
+    "<button id='rec' title='Record / Stop (R)'>&#9679; Record</button>"
+    "<button id='mbtn' title='Recordings menu (M)'>Recordings (0)</button>"
+    "</div>"
+    "<div id='menu'></div>"
     "<script>"
     "const v=document.getElementById('player');"
-    "let started=false;"
+    "const recBtn=document.getElementById('rec');"
+    "const mBtn=document.getElementById('mbtn');"
+    "const menu=document.getElementById('menu');"
+    "let started=false,recording=false,userPaused=false;"
     "setInterval(()=>{if(!v.buffered.length)return;const end=v.buffered.end(v.buffered.length-1);"
     "const lag=end-v.currentTime;"
-    "if(!started){if(lag>=0.8){started=true;v.play().catch(()=>{});}return;}"
-    "if(lag>4.0)v.currentTime=end-1.2;"
-    "if(v.paused&&lag>=0.5)v.play().catch(()=>{});},250);"
+    "if(!started){if(lag>=0.8){started=true;if(!userPaused)v.play().catch(()=>{});}return;}"
+    "if(!userPaused&&lag>4.0)v.currentTime=end-1.2;"
+    "if(!userPaused&&v.paused&&lag>=0.5)v.play().catch(()=>{});},250);"
+    "function fmtSz(b){if(b<1024)return b+' B';if(b<1048576)return (b/1024).toFixed(1)+' KB';"
+    "return (b/1048576).toFixed(1)+' MB';}"
+    "const hint=\"<div class='hint'>R: Record &middot; M: Menu &middot; F: Fullscreen &middot; Space: Pause &middot; L: Live</div>\";"
+    "function render(d){"
+    "  recording=!!d.recording;"
+    "  recBtn.className=recording?'on':'';"
+    "  recBtn.innerHTML=recording?'&#9632; Stop':'&#9679; Record';"
+    "  mBtn.textContent='Recordings ('+d.files.length+')';"
+    "  if(!d.files.length){menu.innerHTML=\"<div class='empty'>No recordings yet</div>\"+hint;return;}"
+    "  menu.innerHTML=d.files.map(f=>{"
+    "    const act=recording&&f.name===d.active;"
+    "    return \"<div class='row'><span class='name' title='\"+f.name+\"'>\"+f.name+\"</span>\""
+    "      +\"<span class='sz'>\"+fmtSz(f.size)+(act?' (REC)':'')+\"</span>\""
+    "      +\"<a class='dl' href='/recordings/\"+encodeURIComponent(f.name)+\"' download>Download</a>\""
+    "      +(act?'':\"<button class='del' data-n='\"+f.name+\"'>&times;</button>\")+\"</div>\";"
+    "  }).join('')+hint;"
+    "}"
+    "async function refresh(){try{const r=await fetch('/api/recordings');if(r.ok)render(await r.json());}catch{}}"
+    "async function toggleRec(){"
+    "  const r=await fetch(recording?'/api/record/stop':'/api/record/start',{method:'POST'});"
+    "  if(r.ok)render(await r.json());"
+    "}"
+    "function toggleMenu(){menu.classList.toggle('open');if(menu.classList.contains('open'))refresh();}"
+    "recBtn.onclick=toggleRec;"
+    "mBtn.onclick=toggleMenu;"
+    "menu.onclick=async(e)=>{"
+    "  const b=e.target.closest('.del');if(!b)return;"
+    "  const r=await fetch('/api/recordings/delete/'+encodeURIComponent(b.dataset.n),{method:'POST'});"
+    "  if(r.ok)render(await r.json());"
+    "};"
+    "document.addEventListener('keydown',(e)=>{"
+    "  if(e.ctrlKey||e.metaKey||e.altKey)return;"
+    "  const k=e.key.toLowerCase();"
+    "  if(k==='r'){e.preventDefault();toggleRec();}"
+    "  else if(k==='m'){e.preventDefault();toggleMenu();}"
+    "  else if(k==='f'){e.preventDefault();document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen().catch(()=>{});}"
+    "  else if(e.code==='Space'){e.preventDefault();if(v.paused){userPaused=false;v.play().catch(()=>{});}else{userPaused=true;v.pause();}}"
+    "  else if(k==='l'){e.preventDefault();userPaused=false;if(v.buffered.length)v.currentTime=v.buffered.end(v.buffered.length-1)-0.5;v.play().catch(()=>{});}"
+    "  else if(k==='escape'&&menu.classList.contains('open')){menu.classList.remove('open');}"
+    "});"
+    "setInterval(()=>{if(recording||menu.classList.contains('open'))refresh();},3000);"
     "function start(){"
     "  started=false;"
     "  const jmuxer=new JMuxer({node:'player',mode:'video',flushingTime:400,fps:%d,debug:false});"
@@ -135,12 +209,12 @@ static const char INDEX_HTML_FMT[] =
     "  ws.onmessage=(e)=>{jmuxer.feed({video:new Uint8Array(e.data)});};"
     "  ws.onclose=()=>{jmuxer.destroy();started=false;setTimeout(start,200);};"
     "}"
-    "start();"
+    "refresh();start();"
     "</script></body></html>";
-static char index_html[2048];
+static char index_html[8192];
 static size_t index_html_len = 0;
 
-enum ClientState { STATE_UNUSED = 0, STATE_HTTP, STATE_WS, STATE_MKV };
+enum ClientState { STATE_UNUSED = 0, STATE_HTTP, STATE_WS, STATE_MKV, STATE_FILE };
 
 struct Client {
     int fd;
@@ -154,13 +228,8 @@ struct Client {
     int mkv_header_sent;
     uint64_t mkv_t0_ms;
     uint64_t mkv_cluster_ms;
-};
-
-struct MkvRecorder {
-    FILE *fp;
-    int header_sent;
-    uint64_t t0_ms;
-    uint64_t cluster_ms;
+    int file_fd;
+    off_t file_rem;
 };
 
 static inline int set_nonblocking(int fd) {
@@ -170,6 +239,7 @@ static inline int set_nonblocking(int fd) {
 
 static void close_client(struct Client *c) {
     if (c->fd >= 0) close(c->fd);
+    if (c->file_fd >= 0) close(c->file_fd);
     free(c->tx_buf);
     c->tx_buf = NULL;
     c->tx_head = 0;
@@ -178,6 +248,8 @@ static void close_client(struct Client *c) {
     c->mkv_header_sent = 0;
     c->mkv_t0_ms = 0;
     c->mkv_cluster_ms = 0;
+    c->file_fd = -1;
+    c->file_rem = 0;
     c->fd = -1;
     c->state = STATE_UNUSED;
     c->req_len = 0;
@@ -194,11 +266,34 @@ static void flush_client_tx(struct Client *c) {
         } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             break;
         } else {
-            fprintf(stderr, "%s viewer write error\n",
-                    c->state == STATE_MKV ? "MKV" : "WebSocket");
+            if (c->state == STATE_WS || c->state == STATE_MKV) {
+                fprintf(stderr, "%s viewer write error\n",
+                        c->state == STATE_MKV ? "MKV" : "WebSocket");
+            }
             close_client(c);
             break;
         }
+    }
+}
+
+static void flush_client_file(struct Client *c) {
+    if (c->tx_len > 0) {
+        flush_client_tx(c);
+        if (c->state != STATE_FILE || c->tx_len > 0) return;
+    }
+    if (c->file_rem <= 0) {
+        close_client(c);
+        return;
+    }
+    size_t chunk = (c->file_rem > FILE_SEND_CHUNK) ? FILE_SEND_CHUNK : (size_t)c->file_rem;
+    ssize_t n = sendfile(c->fd, c->file_fd, NULL, chunk);
+    if (n > 0) {
+        c->file_rem -= n;
+        if (c->file_rem <= 0) close_client(c);
+    } else if (n == 0) {
+        close_client(c);
+    } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+        close_client(c);
     }
 }
 
@@ -209,8 +304,10 @@ static void queue_client_tx(struct Client *c, const uint8_t *data, size_t len) {
         if (sent == (ssize_t)len) return;
         if (sent < 0) {
             if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                fprintf(stderr, "%s viewer write error\n",
-                        c->state == STATE_MKV ? "MKV" : "WebSocket");
+                if (c->state == STATE_WS || c->state == STATE_MKV) {
+                    fprintf(stderr, "%s viewer write error\n",
+                            c->state == STATE_MKV ? "MKV" : "WebSocket");
+                }
                 close_client(c);
                 return;
             }
@@ -437,7 +534,40 @@ static void process_nal(struct Client *clients, struct MkvRecorder *rec,
     }
 }
 
-static void handle_http(struct Client *c) {
+static void send_json_resp(struct Client *c, const char *json, size_t len) {
+    char hdr[256];
+    int hlen = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: application/json\r\n"
+        "Cache-Control: no-store\r\n"
+        "Content-Length: %zu\r\n"
+        "Connection: close\r\n\r\n", len);
+    send(c->fd, hdr, (size_t)hlen, MSG_NOSIGNAL | MSG_DONTWAIT);
+    send(c->fd, json, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+    close_client(c);
+}
+
+static void send_status(struct Client *c, const char *status) {
+    char hdr[128];
+    int hlen = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", status);
+    send(c->fd, hdr, (size_t)hlen, MSG_NOSIGNAL | MSG_DONTWAIT);
+    close_client(c);
+}
+
+static int extract_url_token(const char *start, char *out, size_t out_sz) {
+    size_t i = 0;
+    while (start[i] && start[i] != ' ' && start[i] != '?' &&
+           start[i] != '\r' && start[i] != '\n') {
+        if (i + 1 >= out_sz) return -1;
+        out[i] = start[i];
+        i++;
+    }
+    out[i] = '\0';
+    return (i > 0) ? 0 : -1;
+}
+
+static void handle_http(struct Client *c, struct MkvRecorder *rec) {
     ssize_t n = recv(c->fd, c->req + c->req_len, sizeof(c->req) - 1 - c->req_len, 0);
     if (n <= 0) {
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
@@ -504,6 +634,73 @@ static void handle_http(struct Client *c) {
         c->state = STATE_MKV;
         queue_client_tx(c, (const uint8_t *)hdr, (size_t)hlen);
         fprintf(stderr, "MKV viewer connected\n");
+    } else if (strncmp(c->req, "POST /api/record/start", 22) == 0) {
+        mkv_rec_start(rec);
+        static char json[16384];
+        size_t jlen = mkv_list_json(rec, json, sizeof(json));
+        send_json_resp(c, json, jlen);
+    } else if (strncmp(c->req, "POST /api/record/stop", 21) == 0) {
+        mkv_rec_stop(rec);
+        static char json[16384];
+        size_t jlen = mkv_list_json(rec, json, sizeof(json));
+        send_json_resp(c, json, jlen);
+    } else if (strncmp(c->req, "GET /api/recordings", 19) == 0) {
+        static char json[16384];
+        size_t jlen = mkv_list_json(rec, json, sizeof(json));
+        send_json_resp(c, json, jlen);
+    } else if (strncmp(c->req, "POST /api/recordings/delete/", 28) == 0) {
+        char name[128];
+        if (extract_url_token(c->req + 28, name, sizeof(name)) == 0 &&
+            mkv_is_safe_name(name) &&
+            !(rec->fp && strcmp(name, rec->active_name) == 0)) {
+            char path[400];
+            snprintf(path, sizeof(path), "%s/%s", rec->dir, name);
+            unlink(path);
+        }
+        static char json[16384];
+        size_t jlen = mkv_list_json(rec, json, sizeof(json));
+        send_json_resp(c, json, jlen);
+    } else if (strncmp(c->req, "GET /recordings/", 16) == 0) {
+        char name[128];
+        if (extract_url_token(c->req + 16, name, sizeof(name)) != 0 ||
+            !mkv_is_safe_name(name)) {
+            send_status(c, "400 Bad Request");
+            return;
+        }
+        if (rec->fp && strcmp(name, rec->active_name) == 0) fflush(rec->fp);
+        char path[400];
+        snprintf(path, sizeof(path), "%s/%s", rec->dir, name);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) {
+            send_status(c, "404 Not Found");
+            return;
+        }
+        struct stat st;
+        if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+            close(fd);
+            send_status(c, "404 Not Found");
+            return;
+        }
+        c->tx_buf = malloc(1024);
+        if (!c->tx_buf) {
+            close(fd);
+            close_client(c);
+            return;
+        }
+        c->tx_head = 0;
+        c->tx_len = 0;
+        c->file_fd = fd;
+        c->file_rem = st.st_size;
+        c->state = STATE_FILE;
+        char hdr[512];
+        int hlen = snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: video/x-matroska\r\n"
+            "Content-Disposition: attachment; filename=\"%s\"\r\n"
+            "Content-Length: %llu\r\n"
+            "Connection: close\r\n\r\n",
+            name, (unsigned long long)st.st_size);
+        queue_client_tx(c, (const uint8_t *)hdr, (size_t)hlen);
     } else if (strncmp(c->req, "GET /jmuxer.min.js", 18) == 0) {
         char hdr[256];
         int hlen = snprintf(hdr, sizeof(hdr),
@@ -532,7 +729,7 @@ static void handle_http(struct Client *c) {
 int main(int argc, char *argv[]) {
     int port = (argc > 1) ? atoi(argv[1]) : 8080;
     int fps = (argc > 2 && atoi(argv[2]) > 0) ? atoi(argv[2]) : 30;
-    const char *record_path = (argc > 3 && argv[3][0] != '\0') ? argv[3] : NULL;
+    const char *record_arg = (argc > 3 && argv[3][0] != '\0') ? argv[3] : NULL;
 
     int nhtml = snprintf(index_html, sizeof(index_html), INDEX_HTML_FMT, fps);
     if (nhtml < 0 || (size_t)nhtml >= sizeof(index_html)) return 1;
@@ -542,15 +739,8 @@ int main(int argc, char *argv[]) {
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
 
-    struct MkvRecorder rec = {0};
-    if (record_path) {
-        rec.fp = fopen(record_path, "wb");
-        if (!rec.fp) {
-            perror("fopen record.mkv");
-            return 1;
-        }
-        setvbuf(rec.fp, NULL, _IOFBF, 65536);
-    }
+    struct MkvRecorder rec;
+    if (mkv_rec_init(&rec, record_arg) < 0) return 1;
 
     fcntl(STDIN_FILENO, F_SETPIPE_SZ, PIPE_BUF_BYTES);
     set_nonblocking(STDIN_FILENO);
@@ -558,7 +748,7 @@ int main(int argc, char *argv[]) {
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {
         perror("socket");
-        if (rec.fp) fclose(rec.fp);
+        mkv_rec_stop(&rec);
         return 1;
     }
 
@@ -575,7 +765,7 @@ int main(int argc, char *argv[]) {
         listen(listen_fd, 8) < 0) {
         perror("bind/listen");
         close(listen_fd);
-        if (rec.fp) fclose(rec.fp);
+        mkv_rec_stop(&rec);
         return 1;
     }
 
@@ -583,6 +773,7 @@ int main(int argc, char *argv[]) {
     memset(clients, 0, sizeof(clients));
     for (int i = 0; i < MAX_CLIENTS; i++) {
         clients[i].fd = -1;
+        clients[i].file_fd = -1;
         clients[i].state = STATE_UNUSED;
     }
 
@@ -590,10 +781,10 @@ int main(int argc, char *argv[]) {
     size_t nal_buf_len = 0;
     fprintf(stderr,
         "ws_h264_server listening on http://0.0.0.0:%d\n"
-        "  settings:  fps=%d max_clients=%d jmuxer=embedded record=%s\n"
-        "  endpoints: / (player), /ws (WebSocket H.264), /stream.mkv (Matroska H.264)\n"
+        "  settings:  fps=%d max_clients=%d jmuxer=embedded rec_dir=%s active=%s\n"
+        "  endpoints: / (player), /ws (WebSocket H.264), /stream.mkv (Matroska), /recordings/\n"
         "  buffers:   pipe=%dKB sndbuf=%dKB nal=%dKB tx=%dKB drop_thresh=%dKB\n",
-        port, fps, MAX_CLIENTS, record_path ? record_path : "off",
+        port, fps, MAX_CLIENTS, rec.dir, rec.fp ? rec.active_name : "none",
         PIPE_BUF_BYTES / 1024, SOCK_SNDBUF_BYTES / 1024,
         NAL_BUF_SIZE / 1024, CLIENT_TX_BUF_SIZE / 1024,
         CLIENT_DROP_THRESH / 1024);
@@ -608,7 +799,7 @@ int main(int argc, char *argv[]) {
         for (int i = 0; i < MAX_CLIENTS; i++) {
             if (clients[i].state != STATE_UNUSED) {
                 short ev = POLLIN;
-                if (clients[i].tx_len > 0) ev |= POLLOUT;
+                if (clients[i].tx_len > 0 || clients[i].state == STATE_FILE) ev |= POLLOUT;
                 client_map[nfds - 2] = i;
                 pfds[nfds++] = (struct pollfd){.fd = clients[i].fd, .events = ev};
             }
@@ -637,6 +828,7 @@ int main(int argc, char *argv[]) {
                 for (int i = 0; i < MAX_CLIENTS; i++) {
                     if (clients[i].state == STATE_UNUSED) {
                         clients[i].fd = cfd;
+                        clients[i].file_fd = -1;
                         clients[i].state = STATE_HTTP;
                         clients[i].req_len = 0;
                         placed = 1;
@@ -647,25 +839,32 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        /* Handle HTTP handshakes, disconnects, and queued writes */
+        /* Handle HTTP handshakes, disconnects, and queued writes / file downloads */
         for (int p = 2; p < nfds; p++) {
             int idx = client_map[p - 2];
             if (pfds[p].revents & (POLLIN | POLLHUP | POLLERR)) {
                 if (clients[idx].state == STATE_HTTP) {
-                    handle_http(&clients[idx]);
-                } else if (clients[idx].state == STATE_WS || clients[idx].state == STATE_MKV) {
+                    handle_http(&clients[idx], &rec);
+                } else if (clients[idx].state == STATE_WS ||
+                           clients[idx].state == STATE_MKV ||
+                           clients[idx].state == STATE_FILE) {
                     uint8_t sink[256];
                     ssize_t r = recv(clients[idx].fd, sink, sizeof(sink), 0);
                     if (r <= 0 && !(r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
-                        fprintf(stderr, "%s viewer disconnected\n",
-                                clients[idx].state == STATE_MKV ? "MKV" : "WebSocket");
+                        if (clients[idx].state == STATE_WS || clients[idx].state == STATE_MKV) {
+                            fprintf(stderr, "%s viewer disconnected\n",
+                                    clients[idx].state == STATE_MKV ? "MKV" : "WebSocket");
+                        }
                         close_client(&clients[idx]);
                     }
                 }
             }
-            if ((clients[idx].state == STATE_WS || clients[idx].state == STATE_MKV) &&
-                (pfds[p].revents & POLLOUT)) {
-                flush_client_tx(&clients[idx]);
+            if (pfds[p].revents & POLLOUT) {
+                if (clients[idx].state == STATE_WS || clients[idx].state == STATE_MKV) {
+                    flush_client_tx(&clients[idx]);
+                } else if (clients[idx].state == STATE_FILE) {
+                    flush_client_file(&clients[idx]);
+                }
             }
         }
 
@@ -699,9 +898,6 @@ int main(int argc, char *argv[]) {
 
     for (int i = 0; i < MAX_CLIENTS; i++) close_client(&clients[i]);
     close(listen_fd);
-    if (rec.fp) {
-        fflush(rec.fp);
-        fclose(rec.fp);
-    }
+    mkv_rec_stop(&rec);
     return 0;
 }

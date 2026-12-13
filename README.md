@@ -42,8 +42,8 @@ HEIGHT=720
 FPS=25
 BITRATE=2000000
 PORT=8080
-# Optional: set a path (e.g. /tmp/stream.mkv) to record locally while streaming
-RECORD_FILE=""
+# Directory for web UI .mkv recordings (default: ./recordings), or a .mkv file to auto-record on start
+RECORD_TARGET="/var/lib/tinystreamer/recordings"
 
 # Replace -f with -n if running headless without an HDMI monitor
 exec rpicam-vid -t 0 \
@@ -58,7 +58,7 @@ exec rpicam-vid -t 0 \
   --intra "$((FPS * 2))" \
   --flush \
   -f \
-  -o - | /usr/local/bin/ws_h264_server "$PORT" "$FPS" "$RECORD_FILE"
+  -o - | /usr/local/bin/ws_h264_server "$PORT" "$FPS" "$RECORD_TARGET"
 ```
 
 Install, make it executable, and test it:
@@ -71,19 +71,22 @@ chmod +x /usr/local/bin/pi-cam-web.sh
 
 **Verification:** You should see `ws_h264_server listening on http://0.0.0.0:8080` in the terminal, live uncompressed video on your HDMI display, and the stream playing when you open `http://<pi-ip>:8080` in a browser.
 
-### Matroska (`.mkv`) Streaming & Local Recording
+### Matroska (`.mkv`) Streaming & Server-Side Recording
 
 `ws_h264_server` includes a minimal zero-dependency Matroska H.264 muxer (`mkv_mux.h`):
 
+- **Web UI Record Button & Recordings Menu (`/`)**: Click **● Record / ■ Stop** in the top-right bar to record `.mkv` files on the Pi (`rec_YYYYMMDD_HHMMSS.mkv`), and open **Recordings** to view file sizes, download `.mkv` files (streamed non-blocking via `sendfile`), or delete old recordings.
+- **Keyboard shortcuts**: `R` (Record/Stop), `M` (Recordings menu), `F` (Fullscreen), `Space` (Play/Pause), `L` (Jump to live), `Esc` (Close menu).
 - **Live HTTP stream (`/stream.mkv`)**: Open directly in VLC, `mpv`, `ffplay`, or OBS, or save remotely with `curl`:
   ```sh
   mpv http://<pi-ip>:8080/stream.mkv
   ffplay -fflags nobuffer http://<pi-ip>:8080/stream.mkv
   curl -o recording.mkv http://<pi-ip>:8080/stream.mkv
   ```
-- **Local recording on the Pi**: Pass an output file as the 3rd argument (or set `RECORD_FILE` in `pi-cam-web.sh`):
+- **Recording directory or auto-record file**: Pass a directory (default `./recordings`) or a `.mkv` file path as the 3rd argument:
   ```sh
-  ... | /usr/local/bin/ws_h264_server 8080 30 /path/to/recording.mkv
+  ... | /usr/local/bin/ws_h264_server 8080 25 /var/lib/tinystreamer/recordings
+  ... | /usr/local/bin/ws_h264_server 8080 25 /path/to/auto_recording.mkv
   ```
 
 ### 2. Optional: Auto-Start on Boot with OpenRC
