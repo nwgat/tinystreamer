@@ -125,8 +125,17 @@ static const char INDEX_HTML_FMT[] =
     "button{background:rgba(20,20,20,.82);color:#fff;border:1px solid rgba(255,255,255,.22);"
     "border-radius:8px;padding:7px 12px;cursor:pointer;font:inherit;backdrop-filter:blur(6px)}"
     "button:hover{background:rgba(45,45,45,.9)}"
+    "button:disabled{opacity:.55;cursor:wait}"
     "#rec.on{background:#c62828;border-color:#ff6b6b}"
     "#ll.on{background:#1565c0;border-color:#64b5f6}"
+    "#hdmi.on{background:#2e7d32;border-color:#81c784}"
+    "body.ui-hidden #bar,body.ui-hidden #menu{display:none!important}"
+    "body.ui-hidden{cursor:none}"
+    "#toast{position:fixed;bottom:18px;left:50%%;transform:translateX(-50%%);"
+    "background:rgba(20,20,20,.88);color:#fff;border:1px solid rgba(255,255,255,.2);"
+    "border-radius:8px;padding:7px 14px;font-size:13px;z-index:20;pointer-events:none;"
+    "opacity:0;transition:opacity .25s;white-space:nowrap}"
+    "#toast.show{opacity:1}"
     "#menu{position:fixed;top:54px;right:12px;width:320px;max-height:70vh;overflow:auto;"
     "background:rgba(18,18,18,.94);border:1px solid rgba(255,255,255,.18);border-radius:10px;"
     "padding:8px;display:none;z-index:10;backdrop-filter:blur(8px)}"
@@ -147,22 +156,47 @@ static const char INDEX_HTML_FMT[] =
     "</head><body><video id='player' muted playsinline></video>"
     "<div id='bar'>"
     "<button id='ll' title='Toggle Low Latency / Smooth (Z)'>&#9889; Low Latency</button>"
+    "<button id='hdmi' title='Toggle Pi Zero 2 W uncompressed HDMI output (D)' style='display:none'>HDMI Off</button>"
     "<button id='snap' title='Screenshot (S)'>&#128247; Snap</button>"
     "<button id='rec' title='Record / Stop (R)'>&#9679; Record</button>"
     "<button id='mbtn' title='Recordings menu (M)'>Recordings (0)</button>"
+    "<button id='hide' title='Hide all controls (H)'>Hide</button>"
     "</div>"
     "<div id='menu'></div>"
+    "<div id='toast'></div>"
     "<script>"
     "const v=document.getElementById('player');"
     "const llBtn=document.getElementById('ll');"
+    "const hdmiBtn=document.getElementById('hdmi');"
     "const snapBtn=document.getElementById('snap');"
     "const recBtn=document.getElementById('rec');"
     "const mBtn=document.getElementById('mbtn');"
+    "const hideBtn=document.getElementById('hide');"
     "const menu=document.getElementById('menu');"
+    "const toast=document.getElementById('toast');"
     "let started=false,recording=false,userPaused=false,ws=null,jmuxer=null,reconn=null;"
+    "let hdmiAvail=false,hdmiOn=false,hdmiBusy=false,toastTimer=null,lastTap=0;"
     "let lowLat=localStorage.getItem('ll')==='1';"
+    "let uiHidden=/[?&](clean=1|controls=0|hide=1)/.test(location.search);"
     "function syncLL(){llBtn.className=lowLat?'on':'';llBtn.innerHTML=lowLat?'&#9889; Low Latency':'Smooth';}"
     "syncLL();"
+    "function showToast(msg){"
+    "  toast.textContent=msg;toast.classList.add('show');"
+    "  if(toastTimer)clearTimeout(toastTimer);"
+    "  toastTimer=setTimeout(()=>toast.classList.remove('show'),1800);"
+    "}"
+    "function setUiHidden(h,notify){"
+    "  uiHidden=!!h;"
+    "  document.body.classList.toggle('ui-hidden',uiHidden);"
+    "  if(uiHidden){"
+    "    menu.classList.remove('open');"
+    "    if(notify)showToast('Controls hidden \\u00b7 Press H, Esc, or double-click to show');"
+    "  }else{"
+    "    if(toastTimer){clearTimeout(toastTimer);toastTimer=null;}"
+    "    toast.classList.remove('show');"
+    "  }"
+    "}"
+    "if(uiHidden)setUiHidden(true,false);"
     "setInterval(()=>{if(!v.buffered.length)return;const end=v.buffered.end(v.buffered.length-1);"
     "const lag=end-v.currentTime;"
     "if(lowLat){"
@@ -181,7 +215,7 @@ static const char INDEX_HTML_FMT[] =
     "}},100);"
     "function fmtSz(b){if(b<1024)return b+' B';if(b<1048576)return (b/1024).toFixed(1)+' KB';"
     "return (b/1048576).toFixed(1)+' MB';}"
-    "const hint=\"<div class='hint'>Z: Low Latency &middot; S: Snap &middot; R: Record &middot; M: Menu &middot; F: Fullscreen &middot; Space: Pause &middot; L: Live</div>\";"
+    "const hint=\"<div class='hint'>Z: Low Latency &middot; D: HDMI &middot; S: Snap &middot; R: Record &middot; M: Menu &middot; H: Hide UI &middot; F: Fullscreen &middot; Space: Pause &middot; L: Live</div>\";"
     "function render(d){"
     "  recording=!!d.recording;"
     "  recBtn.className=recording?'on':'';"
@@ -196,7 +230,23 @@ static const char INDEX_HTML_FMT[] =
     "      +(act?'':\"<button class='del' data-n='\"+f.name+\"'>&times;</button>\")+\"</div>\";"
     "  }).join('')+hint;"
     "}"
+    "function renderHdmi(d){"
+    "  hdmiAvail=!!d.available;hdmiOn=!!d.enabled;"
+    "  hdmiBtn.style.display=hdmiAvail?'':'none';"
+    "  hdmiBtn.className=hdmiOn?'on':'';"
+    "  hdmiBtn.disabled=hdmiBusy;"
+    "  hdmiBtn.textContent=hdmiBusy?'HDMI...':(hdmiOn?'HDMI Lossless':'HDMI Off');"
+    "  hdmiBtn.title='Pi Zero 2 W uncompressed HDMI output: '+(hdmiOn?'ON':'OFF')+' (D)';"
+    "}"
     "async function refresh(){try{const r=await fetch('/api/recordings');if(r.ok)render(await r.json());}catch{}}"
+    "async function refreshHdmi(){try{const r=await fetch('/api/hdmi');if(r.ok)renderHdmi(await r.json());}catch{}}"
+    "async function toggleHdmi(){"
+    "  if(!hdmiAvail||hdmiBusy)return;"
+    "  hdmiBusy=true;const next=!hdmiOn;"
+    "  hdmiBtn.disabled=true;hdmiBtn.textContent='HDMI...';"
+    "  try{const r=await fetch(next?'/api/hdmi/on':'/api/hdmi/off',{method:'POST'});if(r.ok)renderHdmi(await r.json());}catch{}"
+    "  setTimeout(()=>{hdmiBusy=false;refreshHdmi();},1600);"
+    "}"
     "function takeSnap(){"
     "  if(!v.videoWidth||!v.videoHeight)return;"
     "  const c=document.createElement('canvas');c.width=v.videoWidth;c.height=v.videoHeight;"
@@ -219,9 +269,14 @@ static const char INDEX_HTML_FMT[] =
     "  start();"
     "}"
     "llBtn.onclick=toggleLL;"
+    "hdmiBtn.onclick=toggleHdmi;"
     "snapBtn.onclick=takeSnap;"
     "recBtn.onclick=toggleRec;"
     "mBtn.onclick=toggleMenu;"
+    "hideBtn.onclick=()=>setUiHidden(true,true);"
+    "document.addEventListener('dblclick',(e)=>{if(uiHidden){e.preventDefault();setUiHidden(false,false);}});"
+    "document.addEventListener('touchend',(e)=>{if(!uiHidden)return;const now=Date.now();"
+    "  if(now-lastTap<350){e.preventDefault();setUiHidden(false,false);lastTap=0;}else{lastTap=now;}},{passive:false});"
     "menu.onclick=async(e)=>{"
     "  const b=e.target.closest('.del');if(!b)return;"
     "  const r=await fetch('/api/recordings/delete/'+encodeURIComponent(b.dataset.n),{method:'POST'});"
@@ -231,15 +286,17 @@ static const char INDEX_HTML_FMT[] =
     "  if(e.ctrlKey||e.metaKey||e.altKey)return;"
     "  const c=e.code,k=e.key.toLowerCase();"
     "  if(c==='KeyZ'||k==='z'){e.preventDefault();toggleLL();}"
+    "  else if(c==='KeyD'||k==='d'){e.preventDefault();toggleHdmi();}"
+    "  else if(c==='KeyH'||k==='h'){e.preventDefault();setUiHidden(!uiHidden,!uiHidden);}"
     "  else if(c==='KeyS'||k==='s'){e.preventDefault();takeSnap();}"
     "  else if(c==='KeyR'||k==='r'){e.preventDefault();toggleRec();}"
-    "  else if(c==='KeyM'||k==='m'){e.preventDefault();toggleMenu();}"
+    "  else if(c==='KeyM'||k==='m'){e.preventDefault();if(uiHidden)setUiHidden(false,false);toggleMenu();}"
     "  else if(c==='KeyF'||k==='f'){e.preventDefault();document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen().catch(()=>{});}"
     "  else if(c==='Space'){e.preventDefault();if(v.paused){userPaused=false;v.play().catch(()=>{});}else{userPaused=true;v.pause();}}"
     "  else if(c==='KeyL'||k==='l'){e.preventDefault();userPaused=false;v.playbackRate=1;if(v.buffered.length)v.currentTime=v.buffered.end(v.buffered.length-1)-(lowLat?0.04:0.5);v.play().catch(()=>{});}"
-    "  else if(c==='Escape'&&menu.classList.contains('open')){menu.classList.remove('open');}"
+    "  else if(c==='Escape'){if(uiHidden)setUiHidden(false,false);else if(menu.classList.contains('open'))menu.classList.remove('open');}"
     "},true);"
-    "setInterval(()=>{if(recording||menu.classList.contains('open'))refresh();},3000);"
+    "setInterval(()=>{if(recording||menu.classList.contains('open'))refresh();if(hdmiAvail&&!hdmiBusy)refreshHdmi();},3000);"
     "function start(){"
     "  started=false;v.playbackRate=1;"
     "  jmuxer=new JMuxer({node:'player',mode:'video',flushingTime:lowLat?0:400,fps:%d,debug:false});"
@@ -249,9 +306,9 @@ static const char INDEX_HTML_FMT[] =
     "  ws.onmessage=(e)=>{if(jmuxer)jmuxer.feed({video:new Uint8Array(e.data)});};"
     "  ws.onclose=()=>{if(jmuxer){jmuxer.destroy();jmuxer=null;}started=false;reconn=setTimeout(start,200);};"
     "}"
-    "refresh();start();"
+    "refresh();refreshHdmi();start();"
     "</script></body></html>";
-static char index_html[8192];
+static char index_html[16384];
 static size_t index_html_len = 0;
 
 enum ClientState { STATE_UNUSED = 0, STATE_HTTP, STATE_WS, STATE_MKV, STATE_FILE };
@@ -443,7 +500,8 @@ static void broadcast_mkv_frame(struct Client *clients, struct MkvRecorder *rec,
                 }
             }
         }
-        if (rec->header_sent) {
+        if (rec->header_sent && (!rec->wait_keyframe || is_keyframe)) {
+            rec->wait_keyframe = 0;
             uint64_t rel_ts = ts_ms - rec->t0_ms;
             int64_t delta = (int64_t)(rel_ts - rec->cluster_ms);
             if (is_keyframe || delta > 30000 || delta < 0) {
@@ -610,7 +668,53 @@ static int extract_url_token(const char *start, char *out, size_t out_sz) {
     return (i > 0) ? 0 : -1;
 }
 
-static void handle_http(struct Client *c, struct MkvRecorder *rec) {
+struct HdmiCtrl {
+    pid_t ctrl_pid;
+    const char *state_path;
+    int available;
+    int enabled;
+    uint64_t last_switch_ms;
+};
+
+static void hdmi_sync_state(struct HdmiCtrl *hdmi) {
+    if (!hdmi->available || !hdmi->state_path) return;
+    if (hdmi->last_switch_ms && (now_ms() - hdmi->last_switch_ms) < 1500) return;
+    FILE *fp = fopen(hdmi->state_path, "r");
+    if (!fp) return;
+    int ch = fgetc(fp);
+    fclose(fp);
+    if (ch == '0') hdmi->enabled = 0;
+    else if (ch == '1') hdmi->enabled = 1;
+}
+
+static size_t hdmi_status_json(struct HdmiCtrl *hdmi, char *buf, size_t sz) {
+    hdmi_sync_state(hdmi);
+    int n = snprintf(buf, sz, "{\"available\":%s,\"enabled\":%s}",
+                     hdmi->available ? "true" : "false",
+                     hdmi->enabled ? "true" : "false");
+    return (n > 0 && (size_t)n < sz) ? (size_t)n : 0;
+}
+
+static void hdmi_set(struct HdmiCtrl *hdmi, int enable,
+                     struct Client *clients, struct MkvRecorder *rec) {
+    if (!hdmi->available || hdmi->ctrl_pid <= 0) return;
+    if (kill(hdmi->ctrl_pid, enable ? SIGUSR1 : SIGUSR2) == 0) {
+        if (hdmi->enabled != (enable ? 1 : 0)) {
+            for (int i = 0; i < MAX_CLIENTS; i++) {
+                if (clients[i].state == STATE_WS || clients[i].state == STATE_MKV) {
+                    clients[i].wait_keyframe = 1;
+                }
+            }
+            if (rec && rec->fp) rec->wait_keyframe = 1;
+        }
+        hdmi->enabled = enable ? 1 : 0;
+        hdmi->last_switch_ms = now_ms();
+        fprintf(stderr, "HDMI lossless output: %s\n", enable ? "ON (-f)" : "OFF (-n)");
+    }
+}
+
+static void handle_http(struct Client *c, struct Client *clients,
+                        struct MkvRecorder *rec, struct HdmiCtrl *hdmi) {
     ssize_t n = recv(c->fd, c->req + c->req_len, sizeof(c->req) - 1 - c->req_len, 0);
     if (n <= 0) {
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
@@ -689,6 +793,20 @@ static void handle_http(struct Client *c, struct MkvRecorder *rec) {
         c->state = STATE_MKV;
         queue_client_tx(c, (const uint8_t *)hdr, (size_t)hlen);
         fprintf(stderr, "MKV viewer connected\n");
+    } else if (strncmp(c->req, "GET /api/hdmi", 13) == 0) {
+        char json[128];
+        size_t jlen = hdmi_status_json(hdmi, json, sizeof(json));
+        send_json_resp(c, json, jlen);
+    } else if (strncmp(c->req, "POST /api/hdmi/on", 17) == 0) {
+        hdmi_set(hdmi, 1, clients, rec);
+        char json[128];
+        size_t jlen = hdmi_status_json(hdmi, json, sizeof(json));
+        send_json_resp(c, json, jlen);
+    } else if (strncmp(c->req, "POST /api/hdmi/off", 18) == 0) {
+        hdmi_set(hdmi, 0, clients, rec);
+        char json[128];
+        size_t jlen = hdmi_status_json(hdmi, json, sizeof(json));
+        send_json_resp(c, json, jlen);
     } else if (strncmp(c->req, "POST /api/record/start", 22) == 0) {
         mkv_rec_start(rec);
         static char json[16384];
@@ -786,6 +904,17 @@ int main(int argc, char *argv[]) {
     struct MkvRecorder rec;
     if (mkv_rec_init(&rec, record_arg) < 0) return 1;
 
+    struct HdmiCtrl hdmi = {0};
+    const char *ctrl_pid_env = getenv("TINYSTREAMER_CTRL_PID");
+    const char *hdmi_state_env = getenv("TINYSTREAMER_HDMI_STATE");
+    const char *hdmi_init_env = getenv("TINYSTREAMER_HDMI_INIT");
+    if (ctrl_pid_env && atoi(ctrl_pid_env) > 0) {
+        hdmi.ctrl_pid = (pid_t)atoi(ctrl_pid_env);
+        hdmi.available = 1;
+        hdmi.state_path = (hdmi_state_env && hdmi_state_env[0]) ? hdmi_state_env : NULL;
+        hdmi.enabled = (hdmi_init_env && atoi(hdmi_init_env) != 0) ? 1 : 0;
+    }
+
     /* Increase stdin pipe buffer to reduce read() syscall frequency */
     fcntl(STDIN_FILENO, F_SETPIPE_SZ, PIPE_BUF_BYTES);
     set_nonblocking(STDIN_FILENO);
@@ -827,10 +956,12 @@ int main(int argc, char *argv[]) {
     size_t nal_buf_len = 0;
     fprintf(stderr,
         "ws_h264_server listening on http://0.0.0.0:%d\n"
-        "  settings:  fps=%d max_clients=%d jmuxer=cdn rec_dir=%s active=%s\n"
-        "  endpoints: / (player), /ws (WebSocket H.264), /stream.mkv (Matroska), /recordings/\n"
+        "  settings:  fps=%d max_clients=%d jmuxer=cdn hdmi=%s rec_dir=%s active=%s\n"
+        "  endpoints: / (player), /ws (WebSocket H.264), /stream.mkv (Matroska), /api/hdmi, /recordings/\n"
         "  buffers:   pipe=%dKB sndbuf=%dKB nal=%dKB tx=%dKB drop_thresh=%dKB\n",
-        port, fps, MAX_CLIENTS, rec.dir, rec.fp ? rec.active_name : "none",
+        port, fps, MAX_CLIENTS,
+        hdmi.available ? (hdmi.enabled ? "on" : "off") : "unavailable",
+        rec.dir, rec.fp ? rec.active_name : "none",
         PIPE_BUF_BYTES / 1024, SOCK_SNDBUF_BYTES / 1024,
         NAL_BUF_SIZE / 1024, CLIENT_TX_BUF_SIZE / 1024,
         CLIENT_DROP_THRESH / 1024);
@@ -890,7 +1021,7 @@ int main(int argc, char *argv[]) {
             int idx = client_map[p - 2];
             if (pfds[p].revents & (POLLIN | POLLHUP | POLLERR)) {
                 if (clients[idx].state == STATE_HTTP) {
-                    handle_http(&clients[idx], &rec);
+                    handle_http(&clients[idx], clients, &rec, &hdmi);
                 } else if (clients[idx].state == STATE_WS ||
                            clients[idx].state == STATE_MKV ||
                            clients[idx].state == STATE_FILE) {

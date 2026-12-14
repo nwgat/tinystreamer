@@ -312,6 +312,7 @@ static size_t mkv_build_simpleblock_hdr(uint8_t *out, uint32_t raw_nal_len,
 struct MkvRecorder {
     FILE *fp;
     int header_sent;
+    int wait_keyframe;
     uint64_t t0_ms;
     uint64_t cluster_ms;
     char dir[256];
@@ -344,6 +345,7 @@ static int mkv_rec_open_path(struct MkvRecorder *rec, const char *path, const ch
     setvbuf(fp, NULL, _IOFBF, 65536);
     rec->fp = fp;
     rec->header_sent = 0;
+    rec->wait_keyframe = 0;
     rec->t0_ms = 0;
     rec->cluster_ms = 0;
     snprintf(rec->active_name, sizeof(rec->active_name), "%s", name);
@@ -417,6 +419,7 @@ static void mkv_rec_stop(struct MkvRecorder *rec) {
     fprintf(stderr, "Recording stopped: %s\n", rec->active_name);
     rec->active_name[0] = '\0';
     rec->header_sent = 0;
+    rec->wait_keyframe = 0;
     rec->t0_ms = 0;
     rec->cluster_ms = 0;
 }
