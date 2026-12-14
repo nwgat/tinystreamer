@@ -86,13 +86,14 @@ chmod +x /usr/local/bin/pi-cam-web.sh
 
 - **Web UI Controls (`/`)**:
   - **⚡ Low Latency / Smooth** (`Z` shortcut, saved in `localStorage`) — Low Latency uses `flushingTime: 0`, instant playback, gentle `1.08×` playback-rate catchup (`> 120 ms`), hard snap (`> 350 ms` → `40 ms`), plus server-side `/ws?ll=1` tuning (`TCP_NOTSENT_LOWAT=16KB`, `SO_SNDBUF=64KB`, `IPTOS_LOWDELAY`, and `64 KB` drop threshold); Smooth uses `flushingTime: 400ms`, 0.8 s pre-buffer, and 1.2 s cushion.
-  - **HDMI Lossless / HDMI Off** (`D` shortcut, available when launched via `pi-cam-web.sh`) — toggles uncompressed fullscreen HDMI output (`rpicam-vid -f` vs `-n`) on the Pi Zero 2 W while keeping the normal web stream and viewers connected (automatically falls back to `-n` if no HDMI display is attached).
+  - **Preset dropdown** (`720p 25fps`, `720p 30fps (LL)`, `1080p 20fps`, `1080p 30fps`, available when launched via `pi-cam-web.sh`) — switches `rpicam-vid` resolution/FPS live for both the web stream and uncompressed HDMI output without restarting `ws_h264_server`.
+  - **HDMI dropdown** (`HDMI: Off`, `HDMI: 720p`, `HDMI: 1080p`, `D` shortcut to toggle on/off) — controls uncompressed fullscreen HDMI output (`rpicam-vid -f` vs `-n`) on the Pi Zero 2 W and stays synchronized with the capture preset (automatically falls back to `-n` if no HDMI display is attached).
   - **📷 Snap** (`S` shortcut) — saves a full-resolution PNG screenshot (`snap_YYYYMMDD_HHMMSS.png`).
   - **● Record / ■ Stop** (`R` shortcut) — records `.mkv` files on the Pi (`rec_YYYYMMDD_HHMMSS.mkv`).
   - **Recordings** (`M` shortcut) — lists saved `.mkv` files with sizes, non-blocking `sendfile` download links, and delete buttons.
   - **Hide** (`H` shortcut, or open `/?clean=1`) — hides all Web UI buttons, menus, and the cursor for an unobstructed view; press `H`, `Esc`, or double-click/double-tap to restore controls.
 - **Keyboard shortcuts**: `Z` (Low Latency / Smooth), `D` (Pi HDMI Lossless on/off), `S` (Screenshot), `R` (Record/Stop), `M` (Recordings menu), `H` (Hide/Show all controls), `F` (Fullscreen), `Space` (Play/Pause), `L` (Jump to live), `Esc` (Show controls / Close menu).
-- **Encode settings (`/etc/conf.d/pi-cam-web`)**: Edit `/etc/conf.d/pi-cam-web` (installed from [`pi-cam-web.conf`](pi-cam-web.conf) and preserved across `install.sh` upgrades) to choose a `PRESET` (`balanced`, `low-latency`, `1080p`) or override `WIDTH`, `HEIGHT`, `FPS`, `BITRATE`, `PROFILE`, `LEVEL`, `INTRA`, `DENOISE`, `PREVIEW`, `PORT`, or `RECORD_TARGET`, then run `rc-service pi-cam-web restart`.
+- **Encode settings (`/etc/conf.d/pi-cam-web`)**: Edit `/etc/conf.d/pi-cam-web` (installed from [`pi-cam-web.conf`](pi-cam-web.conf) and preserved across `install.sh` upgrades) to choose a boot `PRESET` (`balanced`, `low-latency`, `1080p`, `1080p30`) or override `WIDTH`, `HEIGHT`, `FPS`, `BITRATE`, `PROFILE`, `LEVEL`, `INTRA`, `DENOISE`, `PREVIEW`, `PORT`, or `RECORD_TARGET`, then run `rc-service pi-cam-web restart`.
 - **Live HTTP stream (`/stream.mkv`)**: Open directly in VLC, `mpv`, `ffplay`, or OBS, or save remotely with `curl`:
   ```sh
   mpv http://<pi-ip>:8080/stream.mkv
