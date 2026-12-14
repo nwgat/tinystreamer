@@ -150,6 +150,13 @@ start_cam() {
   CAM_PID=$!
 }
 
+flush_server_pipe() {
+  if [ -n "$SRV_PID" ]; then
+    kill -USR1 "$SRV_PID" 2>/dev/null || true
+    sleep 0.05 2>/dev/null || true
+  fi
+}
+
 apply_control() {
   WANT_HDMI="$1"
   WANT_PRESET="$2"
@@ -204,10 +211,12 @@ apply_control() {
 
   if [ "$CHANGED" -eq 0 ]; then
     write_ctrl_state
+    flush_server_pipe
     return
   fi
 
   stop_cam
+  flush_server_pipe
   start_cam
   write_ctrl_state
   if [ "$HDMI_ON" -eq 1 ]; then
@@ -217,6 +226,7 @@ apply_control() {
       wait "$CAM_PID" 2>/dev/null || true
       CAM_PID=""
       HDMI_ON=0
+      flush_server_pipe
       start_cam
       write_ctrl_state
     fi

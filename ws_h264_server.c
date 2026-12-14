@@ -32,10 +32,19 @@
 #define FILE_SEND_CHUNK 65536
 
 static volatile sig_atomic_t g_running = 1;
+static volatile sig_atomic_t g_stream_ready = 0;
+static int g_stream_muted = 0;
+static uint64_t g_mute_since_ms = 0;
+static int g_reset_params = 0;
 
 static void on_signal(int sig) {
     (void)sig;
     g_running = 0;
+}
+
+static void on_stream_ready(int sig) {
+    (void)sig;
+    g_stream_ready = 1;
 }
 
 static uint64_t now_ms(void) {
@@ -699,6 +708,12 @@ static void process_nal(struct Client *clients, struct MkvRecorder *rec,
     static size_t pps_len = 0;
     static uint8_t ws_buf[10 + NAL_BUF_SIZE + 2 * MAX_PARAM_SIZE] __attribute__((aligned(64)));
 
+    if (g_reset_params) {
+        sps_len = 0;
+        pps_len = 0;
+        g_reset_params = 0;
+    }
+
     if (nal_len < 5) return;
     uint8_t nal_type = nal[4] & 0x1F;
 
@@ -921,25 +936,29 @@ static void ctrl_apply(struct HdmiCtrl *hdmi, int want_hdmi, int want_preset,
         hdmi->bitrate_override = new_br_ovr;
         hdmi->bitrate = new_br;
         hdmi->last_switch_ms = now_ms();
+        g_stream_muted = 1;
+        g_stream_ready = 0;
+        g_mute_since_ms = hdmi->last_switch_ms;
+        g_reset_params = 1;
         if (preset_changed) {
             hdmi->fps = PRESETS[new_preset].fps;
             rebuild_index_html(hdmi->fps);
-            for (int i = 0; i < MAX_CLIENTS; i++) {
-                if (clients[i].state == STATE_WS || clients[i].state == STATE_MKV) {
-                    close_client(&clients[i]);
-                }
+        }
+        /* Reconnect WS/MKV viewers so JMuxer/players start a fresh MSE/avcC
+         * session for the restarted rpicam-vid bitstream (prevents black lines
+         * and macroblock corruption when bitrate, preset, or HDMI changes). */
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+            if (clients[i].state == STATE_WS || clients[i].state == STATE_MKV) {
+                close_client(&clients[i]);
             }
-            if (rec && rec->fp) {
+        }
+        if (rec && rec->fp) {
+            if (preset_changed || br_changed) {
                 mkv_rec_stop(rec);
                 mkv_rec_start(rec);
+            } else {
+                rec->wait_keyframe = 1;
             }
-        } else {
-            for (int i = 0; i < MAX_CLIENTS; i++) {
-                if (clients[i].state == STATE_WS || clients[i].state == STATE_MKV) {
-                    clients[i].wait_keyframe = 1;
-                }
-            }
-            if (rec && rec->fp) rec->wait_keyframe = 1;
         }
         fprintf(stderr, "Control updated: preset=%s (%dx%d@%dfps) bitrate=%d hdmi=%s\n",
                 PRESETS[new_preset].id, PRESETS[new_preset].width,
@@ -1176,6 +1195,7 @@ int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+    signal(SIGUSR1, on_stream_ready);
 
     struct MkvRecorder rec;
     if (mkv_rec_init(&rec, record_arg) < 0) return 1;
@@ -1270,7 +1290,16 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        if (poll(pfds, (nfds_t)nfds, -1) < 0) {
+        if (g_stream_ready || (g_stream_muted && (now_ms() - g_mute_since_ms) > 2500)) {
+            uint8_t drain[16384];
+            while (read(STDIN_FILENO, drain, sizeof(drain)) > 0) {}
+            nal_buf_len = 0;
+            g_reset_params = 1;
+            g_stream_muted = 0;
+            g_stream_ready = 0;
+        }
+
+        if (poll(pfds, (nfds_t)nfds, g_stream_muted ? 200 : -1) < 0) {
             if (errno == EINTR) continue;
             break;
         }
@@ -1335,6 +1364,13 @@ int main(int argc, char *argv[]) {
 
         /* Read raw H.264 from stdin, frame Annex-B NALs, and broadcast */
         if (pfds[0].revents & (POLLIN | POLLHUP)) {
+            if (g_stream_muted) {
+                uint8_t drain[16384];
+                ssize_t dn = read(STDIN_FILENO, drain, sizeof(drain));
+                if (dn == 0) break;
+                nal_buf_len = 0;
+                continue;
+            }
             if (nal_buf_len >= NAL_BUF_SIZE) nal_buf_len = 0;
             ssize_t n = read(STDIN_FILENO, nal_buf + nal_buf_len,
                              NAL_BUF_SIZE - nal_buf_len);
