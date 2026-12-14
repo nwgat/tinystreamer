@@ -26,6 +26,8 @@
 #define CLIENT_TX_BUF_SIZE (8 * 1024 * 1024)
 #define CLIENT_DROP_THRESH (4 * 1024 * 1024)
 #define LOW_LAT_DROP_THRESH (64 * 1024)
+#define LOW_LAT_1080_DROP_THRESH (128 * 1024)
+#define LOW_LAT_HIGH_BR_DROP_THRESH (256 * 1024)
 #define LOW_LAT_NOTSENT_LOWAT 16384
 #define FILE_SEND_CHUNK 65536
 
@@ -128,8 +130,9 @@ static const char INDEX_HTML_FMT[] =
     "button:hover,select:hover{background:rgba(45,45,45,.9)}"
     "button:disabled,select:disabled{opacity:.55;cursor:wait}"
     "select option{background:#181818;color:#fff}"
+    "select optgroup{background:#121212;color:#aaa}"
     "#rec.on{background:#c62828;border-color:#ff6b6b}"
-    "#ll.on{background:#1565c0;border-color:#64b5f6}"
+    "#preset.ll{background:#1565c0;border-color:#64b5f6}"
     "#hdmi.on{background:#2e7d32;border-color:#81c784}"
     "body.ui-hidden #bar,body.ui-hidden #menu{display:none!important}"
     "body.ui-hidden{cursor:none}"
@@ -157,12 +160,39 @@ static const char INDEX_HTML_FMT[] =
     "<script src='/jmuxer.min.js'></script>"
     "</head><body><video id='player' muted playsinline></video>"
     "<div id='bar'>"
-    "<button id='ll' title='Toggle Low Latency / Smooth (Z)'>&#9889; Low Latency</button>"
-    "<select id='preset' title='Stream & HDMI capture preset' style='display:none'>"
-    "<option value='balanced'>720p 25fps</option>"
-    "<option value='low-latency'>720p 30fps (LL)</option>"
-    "<option value='1080p'>1080p 20fps</option>"
-    "<option value='1080p30'>1080p 30fps</option>"
+    "<select id='preset' title='Quality &amp; Latency preset (Z toggles Smooth / LL)'>"
+    "<optgroup label='720p'>"
+    "<option value='balanced'>720p25 Smooth &middot; High</option>"
+    "<option value='720p-base'>720p25 Smooth &middot; Base</option>"
+    "<option value='720p-ll-high'>&#9889; 720p30 LL &middot; High</option>"
+    "<option value='low-latency'>&#9889; 720p30 LL &middot; Base</option>"
+    "</optgroup>"
+    "<optgroup label='1080p25'>"
+    "<option value='1080p'>1080p25 Smooth &middot; High</option>"
+    "<option value='1080p-base'>1080p25 Smooth &middot; Base</option>"
+    "<option value='1080p-ll-high'>&#9889; 1080p25 LL &middot; High</option>"
+    "<option value='1080p-ll-base'>&#9889; 1080p25 LL &middot; Base</option>"
+    "</optgroup>"
+    "<optgroup label='1080p30'>"
+    "<option value='1080p30'>1080p30 Smooth &middot; High</option>"
+    "<option value='1080p30-base'>1080p30 Smooth &middot; Base</option>"
+    "<option value='1080p30-ll-high'>&#9889; 1080p30 LL &middot; High</option>"
+    "<option value='1080p30-ll-base'>&#9889; 1080p30 LL &middot; Base</option>"
+    "</optgroup>"
+    "</select>"
+    "<select id='bitrate' title='H.264 encoder bitrate' style='display:none'>"
+    "<option value='0'>Auto</option>"
+    "<option value='1000000'>1 Mbps</option>"
+    "<option value='1500000'>1.5 Mbps</option>"
+    "<option value='2000000'>2 Mbps</option>"
+    "<option value='2500000'>2.5 Mbps</option>"
+    "<option value='3000000'>3 Mbps</option>"
+    "<option value='3500000'>3.5 Mbps</option>"
+    "<option value='4000000'>4 Mbps</option>"
+    "<option value='5000000'>5 Mbps</option>"
+    "<option value='6000000'>6 Mbps</option>"
+    "<option value='8000000'>8 Mbps</option>"
+    "<option value='10000000'>10 Mbps</option>"
     "</select>"
     "<select id='hdmi' title='Pi Zero 2 W uncompressed HDMI output (D to toggle)' style='display:none'>"
     "<option value='off'>HDMI: Off</option>"
@@ -178,8 +208,8 @@ static const char INDEX_HTML_FMT[] =
     "<div id='toast'></div>"
     "<script>"
     "const v=document.getElementById('player');"
-    "const llBtn=document.getElementById('ll');"
     "const presetSel=document.getElementById('preset');"
+    "const brSel=document.getElementById('bitrate');"
     "const hdmiSel=document.getElementById('hdmi');"
     "const snapBtn=document.getElementById('snap');"
     "const recBtn=document.getElementById('rec');"
@@ -188,12 +218,16 @@ static const char INDEX_HTML_FMT[] =
     "const menu=document.getElementById('menu');"
     "const toast=document.getElementById('toast');"
     "let started=false,recording=false,userPaused=false,ws=null,jmuxer=null,reconn=null;"
-    "let hdmiAvail=false,hdmiOn=false,hdmiBusy=false,toastTimer=null,lastTap=0;"
+    "let hdmiAvail=false,hdmiOn=false,hdmiBusy=false,standaloneUI=false,toastTimer=null,lastTap=0;"
     "let curFps=%d,curPreset='balanced',last720='balanced',last1080='1080p30';"
     "let lowLat=localStorage.getItem('ll')==='1';"
     "let uiHidden=/[?&](clean=1|controls=0|hide=1)/.test(location.search);"
-    "function syncLL(){llBtn.className=lowLat?'on':'';llBtn.innerHTML=lowLat?'&#9889; Low Latency':'Smooth';}"
-    "syncLL();"
+    "const llFlip={'balanced':'720p-ll-high','720p-ll-high':'balanced',"
+    "'720p-base':'low-latency','low-latency':'720p-base',"
+    "'1080p':'1080p-ll-high','1080p-ll-high':'1080p',"
+    "'1080p-base':'1080p-ll-base','1080p-ll-base':'1080p-base',"
+    "'1080p30':'1080p30-ll-high','1080p30-ll-high':'1080p30',"
+    "'1080p30-base':'1080p30-ll-base','1080p30-ll-base':'1080p30-base'};"
     "function showToast(msg){"
     "  toast.textContent=msg;toast.classList.add('show');"
     "  if(toastTimer)clearTimeout(toastTimer);"
@@ -229,7 +263,8 @@ static const char INDEX_HTML_FMT[] =
     "}},100);"
     "function fmtSz(b){if(b<1024)return b+' B';if(b<1048576)return (b/1024).toFixed(1)+' KB';"
     "return (b/1048576).toFixed(1)+' MB';}"
-    "const hint=\"<div class='hint'>Z: Low Latency &middot; D: HDMI &middot; S: Snap &middot; R: Record &middot; M: Menu &middot; H: Hide UI &middot; F: Fullscreen &middot; Space: Pause &middot; L: Live</div>\";"
+    "function fmtBr(b){const m=b/1000000;return (Number.isInteger(m)?m.toFixed(0):m.toFixed(1))+' Mbps';}"
+    "const hint=\"<div class='hint'>Z: Smooth / LL &middot; D: HDMI &middot; S: Snap &middot; R: Record &middot; M: Menu &middot; H: Hide UI &middot; F: Fullscreen &middot; Space: Pause &middot; L: Live</div>\";"
     "function render(d){"
     "  recording=!!d.recording;"
     "  recBtn.className=recording?'on':'';"
@@ -244,29 +279,67 @@ static const char INDEX_HTML_FMT[] =
     "      +(act?'':\"<button class='del' data-n='\"+f.name+\"'>&times;</button>\")+\"</div>\";"
     "  }).join('')+hint;"
     "}"
-    "function is1080(p){return p==='1080p'||p==='1080p30';}"
+    "function is1080(p){return p.startsWith('1080p');}"
+    "function reconnectClient(){"
+    "  v.playbackRate=1;"
+    "  if(reconn){clearTimeout(reconn);reconn=null;}"
+    "  if(ws){ws.onclose=null;ws.close();ws=null;}"
+    "  if(jmuxer){jmuxer.destroy();jmuxer=null;}"
+    "  start();"
+    "}"
     "function renderHdmi(d){"
     "  hdmiAvail=!!d.available;hdmiOn=!!d.enabled;"
+    "  if(!hdmiAvail){"
+    "    hdmiSel.style.display='none';brSel.style.display='none';"
+    "    if(!standaloneUI){standaloneUI=true;presetSel.innerHTML=\"<option value='smooth'>Smooth</option><option value='ll'>&#9889; Low Latency</option>\";}"
+    "    presetSel.value=lowLat?'ll':'smooth';"
+    "    presetSel.className=lowLat?'ll':'';"
+    "    return;"
+    "  }"
     "  if(d.preset){curPreset=d.preset;if(is1080(curPreset))last1080=curPreset;else last720=curPreset;}"
     "  if(d.fps>0)curFps=d.fps;"
-    "  presetSel.style.display=hdmiAvail?'':'none';"
-    "  hdmiSel.style.display=hdmiAvail?'':'none';"
+    "  lowLat=!!d.low_latency;"
+    "  hdmiSel.style.display='';brSel.style.display='';"
     "  presetSel.value=curPreset;"
+    "  presetSel.className=lowLat?'ll':'';"
+    "  const brOvr=d.bitrate_override||0;"
+    "  brSel.options[0].textContent=brOvr?'Auto (Preset)':'Auto ('+fmtBr(d.bitrate||2000000)+')';"
+    "  if(brOvr>0&&!Array.from(brSel.options).some(o=>o.value===String(brOvr))){"
+    "    let co=brSel.querySelector('option[data-c]');"
+    "    if(!co){co=document.createElement('option');co.dataset.c='1';brSel.appendChild(co);}"
+    "    co.value=String(brOvr);co.textContent=fmtBr(brOvr);"
+    "  }"
+    "  brSel.value=String(brOvr);"
     "  hdmiSel.value=!hdmiOn?'off':(is1080(curPreset)?'1080p':'720p');"
     "  hdmiSel.className=hdmiOn?'on':'';"
-    "  presetSel.disabled=hdmiBusy;hdmiSel.disabled=hdmiBusy;"
+    "  presetSel.disabled=hdmiBusy;brSel.disabled=hdmiBusy;hdmiSel.disabled=hdmiBusy;"
     "  hdmiSel.title='Pi Zero 2 W uncompressed HDMI: '+(hdmiOn?(is1080(curPreset)?'1080p':'720p'):'OFF')+' (D to toggle)';"
     "}"
     "async function refresh(){try{const r=await fetch('/api/recordings');if(r.ok)render(await r.json());}catch{}}"
     "async function refreshHdmi(){try{const r=await fetch('/api/hdmi');if(r.ok)renderHdmi(await r.json());}catch{}}"
     "async function applyControl(qs){"
     "  if(!hdmiAvail||hdmiBusy)return;"
-    "  hdmiBusy=true;presetSel.disabled=true;hdmiSel.disabled=true;"
+    "  hdmiBusy=true;presetSel.disabled=true;brSel.disabled=true;hdmiSel.disabled=true;"
     "  try{const r=await fetch('/api/control?'+qs,{method:'POST'});if(r.ok)renderHdmi(await r.json());}catch{}"
     "  setTimeout(()=>{hdmiBusy=false;refreshHdmi();if(recording)refresh();},1600);"
     "}"
     "function toggleHdmi(){applyControl('hdmi='+(hdmiOn?'0':'1'));}"
-    "presetSel.onchange=()=>{const p=presetSel.value;presetSel.blur();applyControl('preset='+encodeURIComponent(p));};"
+    "function toggleLL(){"
+    "  if(!hdmiAvail){"
+    "    lowLat=!lowLat;localStorage.setItem('ll',lowLat?'1':'0');"
+    "    presetSel.value=lowLat?'ll':'smooth';presetSel.className=lowLat?'ll':'';"
+    "    reconnectClient();return;"
+    "  }"
+    "  applyControl('preset='+encodeURIComponent(llFlip[curPreset]||'low-latency'));"
+    "}"
+    "presetSel.onchange=()=>{const p=presetSel.value;presetSel.blur();"
+    "  if(!hdmiAvail){"
+    "    const wantLL=(p==='ll');if(wantLL!==lowLat)toggleLL();"
+    "    return;"
+    "  }"
+    "  applyControl('preset='+encodeURIComponent(p));"
+    "};"
+    "brSel.onchange=()=>{const b=brSel.value;brSel.blur();applyControl('bitrate='+encodeURIComponent(b));};"
     "hdmiSel.onchange=()=>{const m=hdmiSel.value;hdmiSel.blur();"
     "  if(m==='off')applyControl('hdmi=0');"
     "  else if(m==='720p')applyControl(is1080(curPreset)?('hdmi=1&preset='+last720):'hdmi=1');"
@@ -286,14 +359,6 @@ static const char INDEX_HTML_FMT[] =
     "  if(r.ok)render(await r.json());"
     "}"
     "function toggleMenu(){menu.classList.toggle('open');if(menu.classList.contains('open'))refresh();}"
-    "function toggleLL(){"
-    "  lowLat=!lowLat;localStorage.setItem('ll',lowLat?'1':'0');syncLL();v.playbackRate=1;"
-    "  if(reconn){clearTimeout(reconn);reconn=null;}"
-    "  if(ws){ws.onclose=null;ws.close();ws=null;}"
-    "  if(jmuxer){jmuxer.destroy();jmuxer=null;}"
-    "  start();"
-    "}"
-    "llBtn.onclick=toggleLL;"
     "snapBtn.onclick=takeSnap;"
     "recBtn.onclick=toggleRec;"
     "mBtn.onclick=toggleMenu;"
@@ -333,7 +398,7 @@ static const char INDEX_HTML_FMT[] =
     "}"
     "refresh();refreshHdmi().finally(start);"
     "</script></body></html>";
-static char index_html[16384];
+static char index_html[24576];
 static size_t index_html_len = 0;
 
 static int rebuild_index_html(int fps) {
@@ -457,7 +522,8 @@ static void queue_client_tx(struct Client *c, const uint8_t *data, size_t len) {
 }
 
 static void broadcast_ws_frame(struct Client *clients, uint8_t *ws_buf,
-                               size_t payload_len, int is_keyframe) {
+                               size_t payload_len, int is_keyframe,
+                               size_t ll_drop_thresh) {
     uint8_t *send_ptr;
     size_t send_len;
 
@@ -497,7 +563,7 @@ static void broadcast_ws_frame(struct Client *clients, uint8_t *ws_buf,
             }
         } else {
             if (c->wait_keyframe) continue;
-            size_t drop_thresh = c->low_latency ? LOW_LAT_DROP_THRESH : CLIENT_DROP_THRESH;
+            size_t drop_thresh = c->low_latency ? ll_drop_thresh : CLIENT_DROP_THRESH;
             if (c->tx_len + send_len > drop_thresh) {
                 c->wait_keyframe = 1;
                 continue;
@@ -625,7 +691,8 @@ static ssize_t find_start_code(const uint8_t *buf, size_t len, size_t from) {
 }
 
 static void process_nal(struct Client *clients, struct MkvRecorder *rec,
-                        const uint8_t *nal, size_t nal_len, int fps) {
+                        const uint8_t *nal, size_t nal_len, int fps,
+                        size_t ll_drop_thresh) {
     static uint8_t sps[MAX_PARAM_SIZE];
     static uint8_t pps[MAX_PARAM_SIZE];
     static size_t sps_len = 0;
@@ -654,14 +721,14 @@ static void process_nal(struct Client *clients, struct MkvRecorder *rec,
         memcpy(dst, sps, sps_len);
         memcpy(dst + sps_len, pps, pps_len);
         memcpy(dst + sps_len + pps_len, nal, nal_len);
-        broadcast_ws_frame(clients, ws_buf, total, 1);
+        broadcast_ws_frame(clients, ws_buf, total, 1, ll_drop_thresh);
         broadcast_mkv_frame(clients, rec, sps, sps_len, pps, pps_len,
                             nal, nal_len, 1, ts_ms, fps);
     } else if (nal_type == 1) {
         if (nal_len > NAL_BUF_SIZE) return;
         uint64_t ts_ms = now_ms();
         memcpy(ws_buf + 10, nal, nal_len);
-        broadcast_ws_frame(clients, ws_buf, nal_len, 0);
+        broadcast_ws_frame(clients, ws_buf, nal_len, 0, ll_drop_thresh);
         broadcast_mkv_frame(clients, rec, sps, sps_len, pps, pps_len,
                             nal, nal_len, 0, ts_ms, fps);
     }
@@ -705,13 +772,23 @@ struct PresetInfo {
     int width;
     int height;
     int fps;
+    int bitrate;
+    int low_latency;
 };
 
 static const struct PresetInfo PRESETS[] = {
-    {"balanced",    1280,  720, 25},
-    {"low-latency", 1280,  720, 30},
-    {"1080p",       1920, 1080, 20},
-    {"1080p30",     1920, 1080, 30},
+    {"balanced",        1280,  720, 25, 2000000, 0},
+    {"720p-base",       1280,  720, 25, 2200000, 0},
+    {"720p-ll-high",    1280,  720, 30, 2000000, 1},
+    {"low-latency",     1280,  720, 30, 2200000, 1},
+    {"1080p",           1920, 1080, 25, 2500000, 0},
+    {"1080p-base",      1920, 1080, 25, 3000000, 0},
+    {"1080p-ll-high",   1920, 1080, 25, 2800000, 1},
+    {"1080p-ll-base",   1920, 1080, 25, 3200000, 1},
+    {"1080p30",         1920, 1080, 30, 3500000, 0},
+    {"1080p30-base",    1920, 1080, 30, 4000000, 0},
+    {"1080p30-ll-high", 1920, 1080, 30, 3500000, 1},
+    {"1080p30-ll-base", 1920, 1080, 30, 4000000, 1},
 };
 #define NUM_PRESETS ((int)(sizeof(PRESETS) / sizeof(PRESETS[0])))
 
@@ -757,8 +834,18 @@ struct HdmiCtrl {
     int enabled;
     int preset_idx;
     int fps;
+    int bitrate;
+    int bitrate_override;
     uint64_t last_switch_ms;
 };
+
+static size_t ctrl_ll_drop_thresh(const struct HdmiCtrl *hdmi) {
+    if (hdmi->bitrate >= 6000000) return LOW_LAT_HIGH_BR_DROP_THRESH;
+    if (hdmi->bitrate >= 3000000 || PRESETS[hdmi->preset_idx].height >= 1080) {
+        return LOW_LAT_1080_DROP_THRESH;
+    }
+    return LOW_LAT_DROP_THRESH;
+}
 
 static void hdmi_sync_state(struct HdmiCtrl *hdmi) {
     if (!hdmi->available || !hdmi->state_path) return;
@@ -767,8 +854,8 @@ static void hdmi_sync_state(struct HdmiCtrl *hdmi) {
     if (!fp) return;
     int on = -1;
     char pname[32] = {0};
-    int sfps = 0;
-    int got = fscanf(fp, "%d %31s %d", &on, pname, &sfps);
+    int sfps = 0, sbr = 0, sbrovr = 0;
+    int got = fscanf(fp, "%d %31s %d %d %d", &on, pname, &sfps, &sbr, &sbrovr);
     fclose(fp);
     if (got >= 1 && (on == 0 || on == 1)) hdmi->enabled = on;
     if (got >= 2) {
@@ -779,34 +866,49 @@ static void hdmi_sync_state(struct HdmiCtrl *hdmi) {
         hdmi->fps = sfps;
         rebuild_index_html(hdmi->fps);
     }
+    if (got >= 4 && sbr > 0) hdmi->bitrate = sbr;
+    if (got >= 5 && sbrovr >= 0) hdmi->bitrate_override = sbrovr;
 }
 
 static size_t hdmi_status_json(struct HdmiCtrl *hdmi, char *buf, size_t sz) {
     hdmi_sync_state(hdmi);
     const struct PresetInfo *p = &PRESETS[hdmi->preset_idx];
+    int eff_br = (hdmi->bitrate > 0) ? hdmi->bitrate : p->bitrate;
     int n = snprintf(buf, sz,
-        "{\"available\":%s,\"enabled\":%s,\"preset\":\"%s\",\"width\":%d,\"height\":%d,\"fps\":%d}",
+        "{\"available\":%s,\"enabled\":%s,\"preset\":\"%s\",\"width\":%d,\"height\":%d,"
+        "\"fps\":%d,\"low_latency\":%s,\"bitrate\":%d,\"bitrate_override\":%d}",
         hdmi->available ? "true" : "false",
         hdmi->enabled ? "true" : "false",
-        p->id, p->width, p->height, hdmi->fps);
+        p->id, p->width, p->height, hdmi->fps,
+        p->low_latency ? "true" : "false",
+        eff_br, hdmi->bitrate_override);
     return (n > 0 && (size_t)n < sz) ? (size_t)n : 0;
 }
 
 static void ctrl_apply(struct HdmiCtrl *hdmi, int want_hdmi, int want_preset,
-                       struct Client *clients, struct MkvRecorder *rec) {
+                       int want_bitrate, struct Client *clients,
+                       struct MkvRecorder *rec) {
     if (!hdmi->available || hdmi->ctrl_pid <= 0 || !hdmi->cmd_path) return;
     int new_hdmi = (want_hdmi == 0 || want_hdmi == 1) ? want_hdmi : hdmi->enabled;
     int new_preset = (want_preset >= 0 && want_preset < NUM_PRESETS) ? want_preset : hdmi->preset_idx;
+    int new_br_ovr = hdmi->bitrate_override;
+    if (want_bitrate == 0) {
+        new_br_ovr = 0;
+    } else if (want_bitrate >= 250000 && want_bitrate <= 25000000) {
+        new_br_ovr = want_bitrate;
+    }
+    int new_br = (new_br_ovr > 0) ? new_br_ovr : PRESETS[new_preset].bitrate;
     int hdmi_changed = (new_hdmi != hdmi->enabled);
     int preset_changed = (new_preset != hdmi->preset_idx);
-    if (!hdmi_changed && !preset_changed) return;
+    int br_changed = (new_br != hdmi->bitrate || new_br_ovr != hdmi->bitrate_override);
+    if (!hdmi_changed && !preset_changed && !br_changed) return;
 
     char tmp_path[512];
     int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", hdmi->cmd_path);
     if (n <= 0 || (size_t)n >= sizeof(tmp_path)) return;
     FILE *fp = fopen(tmp_path, "w");
     if (!fp) return;
-    fprintf(fp, "%d %s\n", new_hdmi, PRESETS[new_preset].id);
+    fprintf(fp, "%d %s %d\n", new_hdmi, PRESETS[new_preset].id, new_br_ovr);
     fclose(fp);
     if (rename(tmp_path, hdmi->cmd_path) != 0) {
         unlink(tmp_path);
@@ -816,6 +918,8 @@ static void ctrl_apply(struct HdmiCtrl *hdmi, int want_hdmi, int want_preset,
     if (kill(hdmi->ctrl_pid, SIGUSR1) == 0) {
         hdmi->enabled = new_hdmi;
         hdmi->preset_idx = new_preset;
+        hdmi->bitrate_override = new_br_ovr;
+        hdmi->bitrate = new_br;
         hdmi->last_switch_ms = now_ms();
         if (preset_changed) {
             hdmi->fps = PRESETS[new_preset].fps;
@@ -837,9 +941,9 @@ static void ctrl_apply(struct HdmiCtrl *hdmi, int want_hdmi, int want_preset,
             }
             if (rec && rec->fp) rec->wait_keyframe = 1;
         }
-        fprintf(stderr, "Control updated: preset=%s (%dx%d@%dfps) hdmi=%s\n",
+        fprintf(stderr, "Control updated: preset=%s (%dx%d@%dfps) bitrate=%d hdmi=%s\n",
                 PRESETS[new_preset].id, PRESETS[new_preset].width,
-                PRESETS[new_preset].height, hdmi->fps,
+                PRESETS[new_preset].height, hdmi->fps, hdmi->bitrate,
                 new_hdmi ? "ON (-f)" : "OFF (-n)");
     }
 }
@@ -885,7 +989,7 @@ static void handle_http(struct Client *c, struct Client *clients,
         c->wait_keyframe = 1;
         c->low_latency = (strncmp(c->req, "GET /ws?ll=1", 12) == 0);
         if (c->low_latency) {
-            int ll_sndbuf = 65536;
+            int ll_sndbuf = (int)ctrl_ll_drop_thresh(hdmi);
             int tos = 0x10; /* IPTOS_LOWDELAY */
             setsockopt(c->fd, SOL_SOCKET, SO_SNDBUF, &ll_sndbuf, sizeof(ll_sndbuf));
             setsockopt(c->fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
@@ -926,11 +1030,11 @@ static void handle_http(struct Client *c, struct Client *clients,
         fprintf(stderr, "MKV viewer connected\n");
     } else if (strncmp(c->req, "GET /api/hdmi", 13) == 0 ||
                strncmp(c->req, "GET /api/control", 16) == 0) {
-        char json[256];
+        char json[320];
         size_t jlen = hdmi_status_json(hdmi, json, sizeof(json));
         send_json_resp(c, json, jlen);
     } else if (strncmp(c->req, "POST /api/control", 17) == 0) {
-        int want_hdmi = -1, want_preset = -1;
+        int want_hdmi = -1, want_preset = -1, want_bitrate = -1;
         char val[32];
         if (parse_query_param(c->req, "hdmi", val, sizeof(val)) == 0) {
             if (strcmp(val, "1") == 0 || strcmp(val, "on") == 0) want_hdmi = 1;
@@ -939,27 +1043,34 @@ static void handle_http(struct Client *c, struct Client *clients,
         if (parse_query_param(c->req, "preset", val, sizeof(val)) == 0) {
             want_preset = find_preset_idx(val);
         }
-        ctrl_apply(hdmi, want_hdmi, want_preset, clients, rec);
-        char json[256];
+        if (parse_query_param(c->req, "bitrate", val, sizeof(val)) == 0) {
+            char *endp = NULL;
+            long b = strtol(val, &endp, 10);
+            if (endp && *endp == '\0' && (b == 0 || (b >= 250000 && b <= 25000000))) {
+                want_bitrate = (int)b;
+            }
+        }
+        ctrl_apply(hdmi, want_hdmi, want_preset, want_bitrate, clients, rec);
+        char json[320];
         size_t jlen = hdmi_status_json(hdmi, json, sizeof(json));
         send_json_resp(c, json, jlen);
     } else if (strncmp(c->req, "POST /api/hdmi/on", 17) == 0) {
-        ctrl_apply(hdmi, 1, -1, clients, rec);
-        char json[256];
+        ctrl_apply(hdmi, 1, -1, -1, clients, rec);
+        char json[320];
         size_t jlen = hdmi_status_json(hdmi, json, sizeof(json));
         send_json_resp(c, json, jlen);
     } else if (strncmp(c->req, "POST /api/hdmi/off", 18) == 0) {
-        ctrl_apply(hdmi, 0, -1, clients, rec);
-        char json[256];
+        ctrl_apply(hdmi, 0, -1, -1, clients, rec);
+        char json[320];
         size_t jlen = hdmi_status_json(hdmi, json, sizeof(json));
         send_json_resp(c, json, jlen);
     } else if (strncmp(c->req, "POST /api/preset/", 17) == 0) {
         char pname[32];
         if (extract_url_token(c->req + 17, pname, sizeof(pname)) == 0) {
             int pidx = find_preset_idx(pname);
-            if (pidx >= 0) ctrl_apply(hdmi, -1, pidx, clients, rec);
+            if (pidx >= 0) ctrl_apply(hdmi, -1, pidx, -1, clients, rec);
         }
-        char json[256];
+        char json[320];
         size_t jlen = hdmi_status_json(hdmi, json, sizeof(json));
         send_json_resp(c, json, jlen);
     } else if (strncmp(c->req, "POST /api/record/start", 22) == 0) {
@@ -1071,11 +1182,14 @@ int main(int argc, char *argv[]) {
 
     struct HdmiCtrl hdmi = {0};
     hdmi.fps = fps;
+    hdmi.bitrate = PRESETS[0].bitrate;
     const char *ctrl_pid_env = getenv("TINYSTREAMER_CTRL_PID");
     const char *ctrl_cmd_env = getenv("TINYSTREAMER_CTRL_CMD");
     const char *ctrl_state_env = getenv("TINYSTREAMER_CTRL_STATE");
     const char *hdmi_init_env = getenv("TINYSTREAMER_HDMI_INIT");
     const char *preset_init_env = getenv("TINYSTREAMER_PRESET_INIT");
+    const char *bitrate_init_env = getenv("TINYSTREAMER_BITRATE_INIT");
+    const char *bitrate_ovr_env = getenv("TINYSTREAMER_BITRATE_OVERRIDE");
     if (ctrl_pid_env && atoi(ctrl_pid_env) > 0 && ctrl_cmd_env && ctrl_cmd_env[0]) {
         hdmi.ctrl_pid = (pid_t)atoi(ctrl_pid_env);
         hdmi.available = 1;
@@ -1084,6 +1198,10 @@ int main(int argc, char *argv[]) {
         hdmi.enabled = (hdmi_init_env && atoi(hdmi_init_env) != 0) ? 1 : 0;
         int pidx = find_preset_idx(preset_init_env);
         hdmi.preset_idx = (pidx >= 0) ? pidx : 0;
+        hdmi.bitrate = (bitrate_init_env && atoi(bitrate_init_env) > 0)
+            ? atoi(bitrate_init_env) : PRESETS[hdmi.preset_idx].bitrate;
+        hdmi.bitrate_override = (bitrate_ovr_env && atoi(bitrate_ovr_env) > 0)
+            ? atoi(bitrate_ovr_env) : 0;
     }
 
     fcntl(STDIN_FILENO, F_SETPIPE_SZ, PIPE_BUF_BYTES);
@@ -1232,8 +1350,10 @@ int main(int argc, char *argv[]) {
                 }
             } else {
                 ssize_t next;
+                size_t ll_thresh = ctrl_ll_drop_thresh(&hdmi);
                 while ((next = find_start_code(nal_buf, nal_buf_len, (size_t)s + 4)) >= 0) {
-                    process_nal(clients, &rec, nal_buf + s, (size_t)(next - s), hdmi.fps);
+                    process_nal(clients, &rec, nal_buf + s, (size_t)(next - s),
+                                hdmi.fps, ll_thresh);
                     s = next;
                 }
                 size_t rem = nal_buf_len - (size_t)s;
