@@ -4,23 +4,32 @@
 # Load optional Alpine/OpenRC config (survives install.sh upgrades)
 [ -r /etc/conf.d/pi-cam-web ] && . /etc/conf.d/pi-cam-web
 
-# Preset: balanced | low-latency | 1080p
+# Preset: balanced | low-latency | 1080p | 1080p30
 PRESET="${PRESET:-balanced}"
 
-case "$PRESET" in
-  low-latency)
-    DEF_WIDTH=1280; DEF_HEIGHT=720;  DEF_FPS=30; DEF_BITRATE=2000000
-    DEF_PROFILE=baseline; DEF_LEVEL=4; DEF_INTRA=15; DEF_DENOISE=cdn_off
-    ;;
-  1080p)
-    DEF_WIDTH=1920; DEF_HEIGHT=1080; DEF_FPS=20; DEF_BITRATE=2500000
-    DEF_PROFILE=high; DEF_LEVEL=4; DEF_INTRA=40; DEF_DENOISE=auto
-    ;;
-  balanced|*)
-    DEF_WIDTH=1280; DEF_HEIGHT=720;  DEF_FPS=25; DEF_BITRATE=2000000
-    DEF_PROFILE=high; DEF_LEVEL=4; DEF_INTRA=50; DEF_DENOISE=auto
-    ;;
-esac
+set_preset_vars() {
+  case "$1" in
+    low-latency)
+      DEF_WIDTH=1280; DEF_HEIGHT=720;  DEF_FPS=30; DEF_BITRATE=2000000
+      DEF_PROFILE=baseline; DEF_LEVEL=4; DEF_INTRA=15; DEF_DENOISE=cdn_off
+      ;;
+    1080p)
+      DEF_WIDTH=1920; DEF_HEIGHT=1080; DEF_FPS=20; DEF_BITRATE=2500000
+      DEF_PROFILE=high; DEF_LEVEL=4; DEF_INTRA=40; DEF_DENOISE=auto
+      ;;
+    1080p30)
+      DEF_WIDTH=1920; DEF_HEIGHT=1080; DEF_FPS=30; DEF_BITRATE=3500000
+      DEF_PROFILE=high; DEF_LEVEL=4; DEF_INTRA=60; DEF_DENOISE=auto
+      ;;
+    balanced|*)
+      PRESET="balanced"
+      DEF_WIDTH=1280; DEF_HEIGHT=720;  DEF_FPS=25; DEF_BITRATE=2000000
+      DEF_PROFILE=high; DEF_LEVEL=4; DEF_INTRA=50; DEF_DENOISE=auto
+      ;;
+  esac
+}
+
+set_preset_vars "$PRESET"
 
 WIDTH="${WIDTH:-$DEF_WIDTH}"
 HEIGHT="${HEIGHT:-$DEF_HEIGHT}"
@@ -40,21 +49,23 @@ case "$PREVIEW" in
   *)              HDMI_ON=1 ;;
 esac
 
-# Use a FIFO held open on fd 3 so toggling HDMI (-f <-> -n) restarts rpicam-vid
-# without sending EOF to ws_h264_server or dropping active browser/MKV viewers,
-# while tracking child PIDs so OpenRC status stays 'started' and stop/restart
-# cleanly terminates both processes.
+# Use a FIFO held open on fd 3 so toggling HDMI (-f <-> -n) or switching presets
+# restarts rpicam-vid without sending EOF to ws_h264_server, while tracking child
+# PIDs so OpenRC status stays 'started' and stop/restart cleanly terminates both.
 FIFO=$(mktemp -u /tmp/pi-cam-web.XXXXXX)
-HDMI_STATE="${FIFO}.hdmi"
+CTRL_CMD="${FIFO}.cmd"
+CTRL_STATE="${FIFO}.state"
 mkfifo "$FIFO"
 exec 3<>"$FIFO"
 
 CAM_PID=""
 SRV_PID=""
-HDMI_REQ=""
+CTRL_PENDING=0
+FORCE_HDMI_OFF=0
 
-write_hdmi_state() {
-  printf '%s\n' "$HDMI_ON" > "${HDMI_STATE}.tmp" && mv -f "${HDMI_STATE}.tmp" "$HDMI_STATE"
+write_ctrl_state() {
+  printf '%s %s %s\n' "$HDMI_ON" "$PRESET" "$FPS" > "${CTRL_STATE}.tmp" && \
+    mv -f "${CTRL_STATE}.tmp" "$CTRL_STATE"
 }
 
 stop_cam() {
@@ -97,10 +108,40 @@ start_cam() {
   CAM_PID=$!
 }
 
-switch_hdmi() {
+apply_control() {
+  WANT_HDMI="$1"
+  WANT_PRESET="$2"
+  CHANGED=0
+
+  case "$WANT_HDMI" in
+    0|1)
+      if [ "$WANT_HDMI" != "$HDMI_ON" ]; then
+        HDMI_ON="$WANT_HDMI"
+        CHANGED=1
+      fi
+      ;;
+  esac
+
+  case "$WANT_PRESET" in
+    balanced|low-latency|1080p|1080p30)
+      if [ "$WANT_PRESET" != "$PRESET" ]; then
+        PRESET="$WANT_PRESET"
+        set_preset_vars "$PRESET"
+        WIDTH="$DEF_WIDTH"; HEIGHT="$DEF_HEIGHT"; FPS="$DEF_FPS"; BITRATE="$DEF_BITRATE"
+        PROFILE="$DEF_PROFILE"; LEVEL="$DEF_LEVEL"; INTRA="$DEF_INTRA"; DENOISE="$DEF_DENOISE"
+        CHANGED=1
+      fi
+      ;;
+  esac
+
+  if [ "$CHANGED" -eq 0 ]; then
+    write_ctrl_state
+    return
+  fi
+
   stop_cam
   start_cam
-  write_hdmi_state
+  write_ctrl_state
   if [ "$HDMI_ON" -eq 1 ]; then
     sleep 1
     if ! kill -0 "$CAM_PID" 2>/dev/null; then
@@ -109,7 +150,7 @@ switch_hdmi() {
       CAM_PID=""
       HDMI_ON=0
       start_cam
-      write_hdmi_state
+      write_ctrl_state
     fi
   fi
 }
@@ -122,38 +163,42 @@ cleanup() {
   fi
   stop_cam
   exec 3>&- 2>/dev/null || true
-  rm -f "$FIFO" "$HDMI_STATE" "${HDMI_STATE}.tmp"
+  rm -f "$FIFO" "$CTRL_CMD" "${CTRL_CMD}.tmp" "$CTRL_STATE" "${CTRL_STATE}.tmp"
 }
 
-on_hdmi_on()  { HDMI_REQ="1"; }
-on_hdmi_off() { HDMI_REQ="0"; }
+on_ctrl()     { CTRL_PENDING=1; }
+on_hdmi_off() { FORCE_HDMI_OFF=1; CTRL_PENDING=1; }
 
 trap 'cleanup; exit 0' INT TERM
 trap cleanup EXIT
-trap on_hdmi_on USR1
+trap on_ctrl USR1
 trap on_hdmi_off USR2
 
 start_cam
-write_hdmi_state
+write_ctrl_state
 
 TINYSTREAMER_CTRL_PID="$$" \
-TINYSTREAMER_HDMI_STATE="$HDMI_STATE" \
+TINYSTREAMER_CTRL_CMD="$CTRL_CMD" \
+TINYSTREAMER_CTRL_STATE="$CTRL_STATE" \
 TINYSTREAMER_HDMI_INIT="$HDMI_ON" \
+TINYSTREAMER_PRESET_INIT="$PRESET" \
   /usr/local/bin/ws_h264_server "$PORT" "$FPS" "$RECORD_TARGET" < "$FIFO" 3>&- &
 SRV_PID=$!
 
 while kill -0 "$SRV_PID" 2>/dev/null; do
-  if [ -z "$HDMI_REQ" ]; then
+  if [ "$CTRL_PENDING" -eq 0 ]; then
     wait "$SRV_PID" 2>/dev/null || true
   fi
-  while [ -n "$HDMI_REQ" ]; do
-    WANT="$HDMI_REQ"
-    HDMI_REQ=""
-    if [ "$WANT" != "$HDMI_ON" ]; then
-      HDMI_ON="$WANT"
-      switch_hdmi
-    else
-      write_hdmi_state
+  while [ "$CTRL_PENDING" -ne 0 ]; do
+    CTRL_PENDING=0
+    if [ "$FORCE_HDMI_OFF" -ne 0 ]; then
+      FORCE_HDMI_OFF=0
+      apply_control 0 "$PRESET"
+    elif [ -r "$CTRL_CMD" ]; then
+      WANT_HDMI=""
+      WANT_PRESET=""
+      read -r WANT_HDMI WANT_PRESET < "$CTRL_CMD" || true
+      apply_control "$WANT_HDMI" "$WANT_PRESET"
     fi
   done
 done
