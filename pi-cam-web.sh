@@ -81,6 +81,18 @@ PROFILE="${PROFILE:-$DEF_PROFILE}"
 LEVEL="${LEVEL:-$DEF_LEVEL}"
 INTRA="${INTRA:-$DEF_INTRA}"
 DENOISE="${DENOISE:-$DEF_DENOISE}"
+SENSOR_MODE="${SENSOR_MODE:-auto}"
+is_valid_sensor_mode() {
+  case "$1" in
+    auto) return 0 ;;
+    ''|*[!0-9:PU]*) return 1 ;;
+    *:*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+if ! is_valid_sensor_mode "$SENSOR_MODE"; then
+  SENSOR_MODE="auto"
+fi
 PREVIEW="${PREVIEW:--f}"
 PORT="${PORT:-8080}"
 RECORD_TARGET="${RECORD_TARGET:-/var/lib/tinystreamer/recordings}"
@@ -106,7 +118,7 @@ CTRL_PENDING=0
 FORCE_HDMI_OFF=0
 
 write_ctrl_state() {
-  printf '%s %s %s %s %s\n' "$HDMI_ON" "$PRESET" "$FPS" "$BITRATE" "$BITRATE_OVERRIDE" > "${CTRL_STATE}.tmp" && \
+  printf '%s %s %s %s %s %s\n' "$HDMI_ON" "$PRESET" "$FPS" "$BITRATE" "$BITRATE_OVERRIDE" "$SENSOR_MODE" > "${CTRL_STATE}.tmp" && \
     mv -f "${CTRL_STATE}.tmp" "$CTRL_STATE"
 }
 
@@ -132,21 +144,39 @@ start_cam() {
   else
     CUR_PREVIEW="-n"
   fi
-  echo "rpicam-vid: preset=$PRESET ${WIDTH}x${HEIGHT}@${FPS}fps bitrate=$BITRATE profile=$PROFILE level=$LEVEL intra=$INTRA denoise=$DENOISE preview=$CUR_PREVIEW" >&2
-  rpicam-vid -t 0 -v 0 \
-    --width "$WIDTH" \
-    --height "$HEIGHT" \
-    --framerate "$FPS" \
-    --bitrate "$BITRATE" \
-    --codec h264 \
-    --profile "$PROFILE" \
-    --level "$LEVEL" \
-    --inline \
-    --intra "$INTRA" \
-    --denoise "$DENOISE" \
-    --flush \
-    "$CUR_PREVIEW" \
-    -o - > "$FIFO" 3>&- &
+  echo "rpicam-vid: preset=$PRESET ${WIDTH}x${HEIGHT}@${FPS}fps bitrate=$BITRATE mode=$SENSOR_MODE profile=$PROFILE level=$LEVEL intra=$INTRA denoise=$DENOISE preview=$CUR_PREVIEW" >&2
+  if [ "$SENSOR_MODE" != "auto" ] && [ -n "$SENSOR_MODE" ]; then
+    rpicam-vid -t 0 -v 0 \
+      --mode "$SENSOR_MODE" \
+      --width "$WIDTH" \
+      --height "$HEIGHT" \
+      --framerate "$FPS" \
+      --bitrate "$BITRATE" \
+      --codec h264 \
+      --profile "$PROFILE" \
+      --level "$LEVEL" \
+      --inline \
+      --intra "$INTRA" \
+      --denoise "$DENOISE" \
+      --flush \
+      "$CUR_PREVIEW" \
+      -o - > "$FIFO" 3>&- &
+  else
+    rpicam-vid -t 0 -v 0 \
+      --width "$WIDTH" \
+      --height "$HEIGHT" \
+      --framerate "$FPS" \
+      --bitrate "$BITRATE" \
+      --codec h264 \
+      --profile "$PROFILE" \
+      --level "$LEVEL" \
+      --inline \
+      --intra "$INTRA" \
+      --denoise "$DENOISE" \
+      --flush \
+      "$CUR_PREVIEW" \
+      -o - > "$FIFO" 3>&- &
+  fi
   CAM_PID=$!
 }
 
@@ -161,6 +191,7 @@ apply_control() {
   WANT_HDMI="$1"
   WANT_PRESET="$2"
   WANT_BITRATE="$3"
+  WANT_MODE="$4"
   CHANGED=0
 
   case "$WANT_HDMI" in
@@ -197,6 +228,13 @@ apply_control() {
       fi
       ;;
   esac
+
+  if [ -n "$WANT_MODE" ] && is_valid_sensor_mode "$WANT_MODE"; then
+    if [ "$WANT_MODE" != "$SENSOR_MODE" ]; then
+      SENSOR_MODE="$WANT_MODE"
+      CHANGED=1
+    fi
+  fi
 
   set_preset_vars "$PRESET"
   if [ "$BITRATE_OVERRIDE" -gt 0 ]; then
@@ -262,6 +300,7 @@ TINYSTREAMER_HDMI_INIT="$HDMI_ON" \
 TINYSTREAMER_PRESET_INIT="$PRESET" \
 TINYSTREAMER_BITRATE_INIT="$BITRATE" \
 TINYSTREAMER_BITRATE_OVERRIDE="$BITRATE_OVERRIDE" \
+TINYSTREAMER_MODE_INIT="$SENSOR_MODE" \
   /usr/local/bin/ws_h264_server "$PORT" "$FPS" "$RECORD_TARGET" < "$FIFO" 3>&- &
 SRV_PID=$!
 
@@ -273,13 +312,14 @@ while kill -0 "$SRV_PID" 2>/dev/null; do
     CTRL_PENDING=0
     if [ "$FORCE_HDMI_OFF" -ne 0 ]; then
       FORCE_HDMI_OFF=0
-      apply_control 0 "$PRESET" "$BITRATE_OVERRIDE"
+      apply_control 0 "$PRESET" "$BITRATE_OVERRIDE" "$SENSOR_MODE"
     elif [ -r "$CTRL_CMD" ]; then
       WANT_HDMI=""
       WANT_PRESET=""
       WANT_BITRATE=""
-      read -r WANT_HDMI WANT_PRESET WANT_BITRATE < "$CTRL_CMD" || true
-      apply_control "$WANT_HDMI" "$WANT_PRESET" "$WANT_BITRATE"
+      WANT_MODE=""
+      read -r WANT_HDMI WANT_PRESET WANT_BITRATE WANT_MODE < "$CTRL_CMD" || true
+      apply_control "$WANT_HDMI" "$WANT_PRESET" "$WANT_BITRATE" "$WANT_MODE"
     fi
   done
 done
